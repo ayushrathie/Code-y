@@ -1,0 +1,117 @@
+import * as vscode from 'vscode';
+import * as path from 'path';
+import {
+  EditorContextSnapshot,
+  extractCursorWindow,
+  MentionedFileContext,
+} from './promptBuilder';
+import { resolveSafeWorkspacePath } from '../actions/pathSafety';
+
+export {
+  buildMessages,
+  extractCursorWindow,
+  EditorContextSnapshot,
+  MentionedFileContext,
+  PromptBuildInput,
+} from './promptBuilder';
+
+const MAX_WORKSPACE_FILES = 150;
+const MAX_MENTIONED_FILE_CHARS = 6000;
+
+export async function gatherEditorContext(
+  mentionedPaths: string[] = [],
+): Promise<EditorContextSnapshot> {
+  const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+  const rootPath = workspaceFolder?.uri.fsPath;
+
+  const toRel = (uri: vscode.Uri): string => {
+    if (rootPath && uri.fsPath.startsWith(rootPath)) {
+      return path.relative(rootPath, uri.fsPath) || path.basename(uri.fsPath);
+    }
+    return uri.fsPath;
+  };
+
+  const openTabs = new Set<string>();
+  for (const group of vscode.window.tabGroups.all) {
+    for (const tab of group.tabs) {
+      if (tab.input instanceof vscode.TabInputText) {
+        openTabs.add(toRel(tab.input.uri));
+      }
+    }
+  }
+
+  let workspaceFiles: string[] = [];
+  if (workspaceFolder) {
+    const uris = await vscode.workspace.findFiles(
+      '**/*',
+      '{**/node_modules/**,**/.git/**,**/dist/**,**/dist-test/**,**/out/**,**/fingerprint/**,**/run/**}',
+      MAX_WORKSPACE_FILES,
+    );
+    workspaceFiles = uris.map(toRel).sort();
+  }
+
+  const mentionedFiles: MentionedFileContext[] = [];
+  const skipGeneratedRe = /(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|output\.css|.*\.min\.(?:js|css)|dist\/.+)$/i;
+  const candidateRelPaths =
+    mentionedPaths.length > 0
+      ? mentionedPaths.slice(0, 5)
+      : workspaceFiles.length > 0 && workspaceFiles.length <= 8
+        ? workspaceFiles.filter((p) => !skipGeneratedRe.test(p)).slice(0, 3)
+        : [];
+
+  if (rootPath && candidateRelPaths.length > 0) {
+    const perFileMax = mentionedPaths.length > 0 ? MAX_MENTIONED_FILE_CHARS : 2500;
+    for (const rel of candidateRelPaths) {
+      const safePath = resolveSafeWorkspacePath(rootPath, rel);
+      if (!safePath) {
+        continue;
+      }
+      const baseName = path.basename(safePath);
+      if (baseName.startsWith('.env') || safePath.includes(`${path.sep}.git${path.sep}`)) {
+        continue;
+      }
+      try {
+        const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(safePath));
+        const text = Buffer.from(bytes).toString('utf8');
+        if (!text.includes('\u0000')) {
+          mentionedFiles.push({
+            path: rel,
+            content: text.slice(0, perFileMax),
+          });
+        }
+      } catch {
+        // Ignore unreadable mentioned file
+      }
+    }
+  }
+
+  const editor = vscode.window.activeTextEditor;
+  if (!editor) {
+    return {
+      openTabs: Array.from(openTabs),
+      workspaceFiles,
+      mentionedFiles,
+    };
+  }
+
+  const doc = editor.document;
+  const cursorLine = editor.selection.active.line;
+  const windowed = extractCursorWindow(doc.getText(), cursorLine);
+  const selectedText = editor.selection.isEmpty
+    ? undefined
+    : doc.getText(editor.selection);
+
+  return {
+    activeFilePath: toRel(doc.uri),
+    activeLanguageId: doc.languageId,
+    cursorLine: cursorLine + 1,
+    totalLines: windowed.totalLines,
+    windowStartLine: windowed.startLine,
+    windowEndLine: windowed.endLine,
+    windowedCode: windowed.text,
+    selectedText,
+    openTabs: Array.from(openTabs),
+    workspaceFiles,
+    mentionedFiles,
+  };
+}

@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Code-Y — By Rathee Clan</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #000000;
+      --surface: #080c07;
+      --surface-2: #0e140c;
+      --border: #192416;
+      --green: #66ee00;
+      --green-hi: #b4ff70;
+      --text: #eef5eb;
+      --muted: #8c9c86;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+      line-height: 1.55;
+    }
+    .wrap {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 48px 24px 80px;
+    }
+    header {
+      text-align: center;
+      padding: 48px 0 40px;
+      border-bottom: 1px solid var(--border);
+    }
+    .logo-badge {
+      display: inline-flex;
+      width: 64px;
+      height: 64px;
+      border-radius: 16px;
+      border: 1px solid rgba(102, 238, 0, 0.48);
+      background: linear-gradient(145deg, #090e07, #020302);
+      box-shadow: 0 0 28px rgba(102, 238, 0, 0.22);
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0;
+      font-size: clamp(44px, 7vw, 64px);
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      background: linear-gradient(90deg, #66ee00, #c9ff99, #66ee00);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    .byline {
+      margin: 8px 0 18px;
+      font-size: 15px;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: #ffffff;
+    }
+    .subtitle {
+      max-width: 620px;
+      margin: 0 auto 28px;
+      color: var(--muted);
+      font-size: 15px;
+    }
+    .cta-row {
+      display: flex;
+      gap: 12px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    .btn {
+      display: inline-block;
+      padding: 11px 22px;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .btn.primary {
+      background: var(--green);
+      color: #000000;
+      border-color: var(--green);
+      box-shadow: 0 0 22px rgba(102, 238, 0, 0.28);
+    }
+    .btn:hover { border-color: var(--green); }
+    section {
+      margin-top: 44px;
+    }
+    h2 {
+      font-size: 20px;
+      color: var(--green);
+      margin-bottom: 14px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+    }
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 15px;
+      color: var(--green-hi);
+    }
+    pre {
+      background: #050805;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      overflow-x: auto;
+      font-size: 13px;
+      color: #d6f5c9;
+    }
+    form {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+    }
+    input, select, textarea {
+      width: 100%;
+      padding: 10px 12px;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 14px;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--green);
+    }
+    .status {
+      font-size: 13px;
+      color: var(--green-hi);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="logo-badge" aria-hidden="true">
+        <svg width="34" height="34" viewBox="0 0 36 36" fill="none">
+          <path d="M9.5 9L18 18.8L26.5 9" stroke="#66EE00" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M18 18.8V28" stroke="#B4FF70" stroke-width="3.4" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <h1>Code-Y</h1>
+      <div class="byline">By Rathee Clan</div>
+      <p class="subtitle">
+        Local-first AI coding IDE and VS Code extension built for Apple Silicon Macs and hybrid Cloud routing.
+        Hardware-aware model selection keeps compact devices fast without sacrificing high-RAM workstation power.
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="../packaging/dist/Code-Y-0.1.0-arm64.dmg" download>Download Code-Y for Mac (Apple Silicon DMG)</a>
+        <a class="btn" href="../extension/code-y-0.1.0.vsix" download>Download VS Code Extension (.vsix)</a>
+      </div>
+    </header>
+
+    <section>
+      <h2>Install on macOS</h2>
+      <div class="card">
+        <p>1. Open <code>Code-Y-0.1.0-arm64.dmg</code> and drag <strong>Code-Y.app</strong> into <strong>Applications</strong>.</p>
+        <p>2. Clear Gatekeeper quarantine once for ad-hoc signed community releases:</p>
+        <pre>xattr -cr /Applications/Code-Y.app</pre>
+        <p>3. Launch <strong>Code-Y</strong> and click <strong>Setup Local Models</strong> on the home screen, or run in Terminal (starts <code>ollama serve</code> first before pulling):</p>
+        <pre>OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 ollama serve &gt;/tmp/code-y-ollama.log 2&gt;&amp;1 &amp;
+sleep 2 &amp;&amp; ollama pull qwen2.5-coder:3b</pre>
+      </div>
+    </section>
+
+    <section>
+      <h2>Device Storage &amp; Memory Tiers (Strictly Isolated)</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>Low Storage / Compact Tier</h3>
+          <p><code>&lt;= 10 GB RAM</code> or <code>&lt; 25 GB free disk</code></p>
+          <p>Installs compact <code>qwen2.5-coder:1.5b</code> (~1.0 GB) and <code>3b</code> (~1.9 GB). Heavy 7B–32B models are excluded so low-storage devices never swap or run out of disk space.</p>
+        </div>
+        <div class="card">
+          <h3>Balanced Tier</h3>
+          <p><code>16 GB RAM</code> &amp; <code>25–45 GB free disk</code></p>
+          <p>Defaults to <code>qwen2.5-coder:3b</code> (~1.9 GB) for high tok/s with <code>1.5b</code> fast tier and optional <code>7b</code> (~4.4 GB), keeping 14B/32B weights separate.</p>
+        </div>
+        <div class="card">
+          <h3>High RAM &amp; Storage Tier</h3>
+          <p><code>&gt;= 24 GB RAM</code> &amp; <code>&gt;= 45 GB free disk</code></p>
+          <p>Unlocks <code>qwen2.5-coder:14b</code> (~9.0 GB) and <code>32b</code> (~19 GB on &gt;=32 GB / &gt;=65 GB free) alongside fast <code>3b</code> helpers.</p>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Share Feedback &amp; Error Reports</h2>
+      <form id="feedbackForm">
+        <label>
+          <span>Feedback Type</span>
+          <select id="fbType">
+            <option value="Bug / Error">Bug / Error</option>
+            <option value="Performance / Speed">Performance / Speed</option>
+            <option value="UI / UX Suggestion">UI / UX Suggestion</option>
+          </select>
+        </label>
+        <label>
+          <span>Device Tier</span>
+          <select id="fbTier">
+            <option value="Compact (<=10 GB RAM / <25 GB free)">Compact (&lt;=10 GB RAM / &lt;25 GB free)</option>
+            <option value="Balanced (16 GB RAM)">Balanced (16 GB RAM)</option>
+            <option value="Performance (>=24 GB RAM)">Performance (&gt;=24 GB RAM)</option>
+          </select>
+        </label>
+        <label>
+          <span>Summary / Steps to Reproduce</span>
+          <textarea id="fbBody" rows="4" placeholder="Paste redacted feedback from Code-Y: Send Feedback or describe what happened..."></textarea>
+        </label>
+        <div class="cta-row" style="justify-content: flex-start;">
+          <button class="btn primary" type="submit">Copy Formatted Feedback Report</button>
+        </div>
+        <div id="fbStatus" class="status"></div>
+      </form>
+    </section>
+  </div>
+  <script>
+    document.getElementById('feedbackForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const t = document.getElementById('fbType').value;
+      const tier = document.getElementById('fbTier').value;
+      const body = document.getElementById('fbBody').value.trim();
+      const text = `# Code-Y Website Feedback\n- Type: ${t}\n- Device Tier: ${tier}\n\n${body || '(no details)'}`;
+      const status = document.getElementById('fbStatus');
+      try {
+        await navigator.clipboard.writeText(text);
+        status.textContent = 'Formatted feedback copied to clipboard. Paste it into your issue tracker or feedback channel.';
+      } catch {
+        status.textContent = text;
+      }
+    });
+  </script>
+</body>
+</html>

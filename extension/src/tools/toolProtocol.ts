@@ -1,0 +1,213 @@
+import { ToolCall, ToolDefinition } from '../providers/types';
+
+export const MAX_AGENT_STEPS = 8;
+
+export const AGENT_TOOL_DEFINITIONS: ToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read workspace file lines.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative path.' },
+          startLine: { type: 'integer', description: '1-based start line.' },
+          endLine: { type: 'integer', description: '1-based end line.' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_files',
+      description: 'List workspace files.',
+      parameters: {
+        type: 'object',
+        properties: {
+          glob: { type: 'string', description: 'Optional glob.' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_text',
+      description: 'Search text across workspace.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Text to search.' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'edit_file',
+      description: 'Replace exact lines in a file.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative path.' },
+          search: { type: 'string', description: 'Exact lines to match.' },
+          replace: { type: 'string', description: 'Replacement lines.' },
+        },
+        required: ['path', 'search', 'replace'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'create_file',
+      description: 'Create or overwrite a file.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative path.' },
+          content: { type: 'string', description: 'File contents.' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'create_folder',
+      description: 'Create a workspace folder.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative folder path.' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_command',
+      description: 'Run shell command (requires approval).',
+      parameters: {
+        type: 'object',
+        properties: {
+          cmd: { type: 'string', description: 'Shell command.' },
+        },
+        required: ['cmd'],
+      },
+    },
+  },
+];
+
+export const TEXT_TOOL_PROTOCOL_FOOTER = `
+If you need to inspect or modify files or run a command, you may emit a fenced \`\`\`tool JSON block (one tool per block):
+\`\`\`tool
+{"name": "read_file", "arguments": {"path": "src/index.ts", "startLine": 1, "endLine": 80}}
+\`\`\`
+Available tools: read_file(path, startLine?, endLine?), list_files(glob?), search_text(query), edit_file(path, search, replace), create_file(path, content), create_folder(path), run_command(cmd).
+Wait for the tool result before continuing. When no tool is needed, reply normally or with SEARCH/REPLACE edit blocks.
+`.trim();
+
+const KNOWN_TOOL_NAMES = new Set([
+  'read_file',
+  'list_files',
+  'search_text',
+  'edit_file',
+  'create_file',
+  'create_folder',
+  'run_command',
+]);
+
+export function normalizeNativeToolCall(raw: {
+  id?: string;
+  name?: string;
+  arguments?: unknown;
+}): ToolCall | null {
+  const name = (raw.name ?? '').trim();
+  if (!KNOWN_TOOL_NAMES.has(name)) {
+    return null;
+  }
+
+  let args: Record<string, unknown> = {};
+  if (typeof raw.arguments === 'string') {
+    try {
+      const parsed = JSON.parse(raw.arguments) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        args = parsed as Record<string, unknown>;
+      } else {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  } else if (raw.arguments && typeof raw.arguments === 'object' && !Array.isArray(raw.arguments)) {
+    args = raw.arguments as Record<string, unknown>;
+  }
+
+  return {
+    id: raw.id || `call_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name,
+    arguments: args,
+  };
+}
+
+/**
+ * Parses fenced ```tool (or ```json containing {"name": ..., "arguments": ...}) blocks robustly.
+ */
+export function parseTextToolCalls(rawReply: string): {
+  calls: ToolCall[];
+  malformedCount: number;
+} {
+  const normalized = rawReply.replace(/\r\n/g, '\n');
+  const fenceRegex = /```(tool|json)?\s*\n([\s\S]*?)```/gi;
+  const calls: ToolCall[] = [];
+  let malformedCount = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = fenceRegex.exec(normalized)) !== null) {
+    const lang = (match[1] ?? '').toLowerCase();
+    const body = match[2].trim();
+    if (!body) {
+      continue;
+    }
+
+    // Only parse plain ```json blocks if they explicitly look like a tool call payload
+    if (lang !== 'tool' && !body.includes('"name"')) {
+      continue;
+    }
+
+    try {
+      const parsed = JSON.parse(body) as unknown;
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        if (!item || typeof item !== 'object') {
+          if (lang === 'tool') malformedCount++;
+          continue;
+        }
+        const obj = item as Record<string, unknown>;
+        const name = typeof obj.name === 'string' ? obj.name : typeof obj.tool === 'string' ? obj.tool : '';
+        const args = obj.arguments ?? obj.args ?? obj.input ?? {};
+        const tc = normalizeNativeToolCall({ name, arguments: args });
+        if (tc) {
+          calls.push(tc);
+        } else if (lang === 'tool') {
+          malformedCount++;
+        }
+      }
+    } catch {
+      if (lang === 'tool') {
+        malformedCount++;
+      }
+    }
+  }
+
+  return { calls, malformedCount };
+}

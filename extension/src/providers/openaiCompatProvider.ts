@@ -1,0 +1,326 @@
+import { buildChatCompletionsUrl, buildModelsUrl, CLOUD_PRESETS, CloudPresetId } from './cloudPresets';
+import { ChatMessage, ComputeProvider, ModelInfo, StreamEvent, StreamOptions, ToolCall } from './types';
+import { normalizeNativeToolCall } from '../tools/toolProtocol';
+
+export interface CloudProviderConfig {
+  preset: CloudPresetId;
+  baseUrl: string;
+  model: string;
+  maxTokens: number;
+}
+
+interface OpenAIModelsResponse {
+  data?: Array<{ id: string }>;
+}
+
+interface OpenAISSEChunk {
+  choices?: Array<{
+    delta?: {
+      content?: string | null;
+      reasoning_content?: string | null;
+      reasoning?: string | null;
+      tool_calls?: Array<{
+        index?: number;
+        id?: string;
+        function?: { name?: string; arguments?: string };
+      }>;
+    };
+    finish_reason?: string | null;
+  }>;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+  };
+  error?: {
+    message?: string;
+  };
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'AbortError' || err.message.includes('aborted'));
+}
+
+export class OpenAICompatProvider implements ComputeProvider {
+  public readonly id = 'openai-compat';
+
+  constructor(
+    private readonly getConfig: () => CloudProviderConfig,
+    private readonly getApiKey: () => Promise<string | undefined>,
+  ) {}
+
+  async listModels(signal?: AbortSignal): Promise<ModelInfo[]> {
+    const cfg = this.getConfig();
+    const fallbackModel = cfg.model || CLOUD_PRESETS[cfg.preset]?.defaultModel || 'gpt-4o-mini';
+    const apiKey = await this.getApiKey();
+    if (!apiKey) {
+      return [{ id: fallbackModel, name: fallbackModel, providerId: this.id }];
+    }
+
+    const timeoutController = new AbortController();
+    const timeoutId = setTimeout(() => timeoutController.abort(), 4000);
+    const onAbort = () => timeoutController.abort();
+    if (signal) {
+      if (signal.aborted) {
+        timeoutController.abort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    try {
+      const res = await fetch(buildModelsUrl(cfg.baseUrl), {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+        signal: timeoutController.signal,
+      });
+
+      if (!res.ok) {
+        return [{ id: fallbackModel, name: fallbackModel, providerId: this.id }];
+      }
+
+      const data = (await res.json()) as OpenAIModelsResponse;
+      const models = (data.data ?? []).map((m) => ({
+        id: m.id,
+        name: m.id,
+        providerId: this.id,
+      }));
+      return models.length > 0
+        ? models
+        : [{ id: fallbackModel, name: fallbackModel, providerId: this.id }];
+    } catch {
+      return [{ id: fallbackModel, name: fallbackModel, providerId: this.id }];
+    } finally {
+      clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  async *stream(messages: ChatMessage[], opts: StreamOptions): AsyncIterable<StreamEvent> {
+    const cfg = this.getConfig();
+    const apiKey = await this.getApiKey();
+    if (!apiKey) {
+      yield {
+        type: 'error',
+        code: 'AUTH',
+        message: 'No cloud API key configured. Run "Code-Y: Set API Key" to add one.',
+      };
+      return;
+    }
+
+    const model = opts.model || cfg.model || CLOUD_PRESETS[cfg.preset]?.defaultModel;
+    const url = buildChatCompletionsUrl(cfg.baseUrl);
+    const startedAt = Date.now();
+
+    yield { type: 'loading', model };
+
+    let response: Response;
+    try {
+      const payload: Record<string, unknown> = {
+        model,
+        messages,
+        stream: true,
+        max_tokens: opts.numPredict ?? cfg.maxTokens ?? 1024,
+        temperature: opts.temperature ?? 0.2,
+      };
+      if (opts.tools && opts.tools.length > 0) {
+        payload.tools = opts.tools;
+      }
+      response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        signal: opts.signal,
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      if (isAbortError(err)) {
+        yield { type: 'error', code: 'ABORTED', message: 'Generation stopped.' };
+        return;
+      }
+      yield {
+        type: 'error',
+        code: 'UNREACHABLE',
+        message: `Could not reach cloud endpoint (${cfg.baseUrl}).`,
+      };
+      return;
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      yield {
+        type: 'error',
+        code: 'AUTH',
+        message: 'Cloud API key rejected (401/403). Update your key via "Code-Y: Set API Key".',
+      };
+      return;
+    }
+
+    if (response.status === 429) {
+      yield {
+        type: 'error',
+        code: 'RATE_LIMIT',
+        message: 'Cloud provider rate limit reached (HTTP 429).',
+      };
+      return;
+    }
+
+    if (!response.ok) {
+      const bodyText = await response.text().catch(() => '');
+      yield {
+        type: 'error',
+        code: 'API_ERROR',
+        message: `Cloud API error (${response.status}): ${bodyText.slice(0, 300) || response.statusText}`,
+      };
+      return;
+    }
+
+    if (!response.body) {
+      yield { type: 'error', code: 'API_ERROR', message: 'Cloud endpoint returned an empty stream.' };
+      return;
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let promptTokens: number | undefined;
+    let completionTokens: number | undefined;
+    let totalChars = 0;
+    let ttftMs: number | undefined;
+    const partialToolCalls = new Map<number, { id?: string; name: string; arguments: string }>();
+
+    const finalizeToolCalls = (): ToolCall[] => {
+      const out: ToolCall[] = [];
+      for (const [, raw] of [...partialToolCalls.entries()].sort((a, b) => a[0] - b[0])) {
+        const tc = normalizeNativeToolCall({
+          id: raw.id,
+          name: raw.name,
+          arguments: raw.arguments || '{}',
+        });
+        if (tc) {
+          out.push(tc);
+        }
+      }
+      return out;
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || !line.startsWith('data:')) {
+            continue;
+          }
+
+          const payload = line.slice(5).trim();
+          if (payload === '[DONE]') {
+            const toolCalls = finalizeToolCalls();
+            if (toolCalls.length > 0) {
+              yield { type: 'tool_calls', calls: toolCalls };
+            }
+            const latencyMs = Date.now() - startedAt;
+            const estCompletion = completionTokens ?? Math.max(1, Math.round(totalChars / 4));
+            const tokensPerSec =
+              latencyMs > 0 ? Number(((estCompletion / latencyMs) * 1000).toFixed(1)) : undefined;
+            yield {
+              type: 'done',
+              promptTokens,
+              completionTokens: estCompletion,
+              tokensPerSec,
+              ttftMs,
+              latencyMs,
+            };
+            return;
+          }
+
+          let parsed: OpenAISSEChunk;
+          try {
+            parsed = JSON.parse(payload) as OpenAISSEChunk;
+          } catch {
+            continue;
+          }
+
+          if (parsed.error?.message) {
+            yield { type: 'error', code: 'API_ERROR', message: parsed.error.message };
+            return;
+          }
+
+          if (parsed.usage) {
+            promptTokens = parsed.usage.prompt_tokens ?? promptTokens;
+            completionTokens = parsed.usage.completion_tokens ?? completionTokens;
+          }
+
+          const deltaObj = parsed.choices?.[0]?.delta;
+          if (deltaObj?.tool_calls) {
+            for (const tcDelta of deltaObj.tool_calls) {
+              const idx = tcDelta.index ?? 0;
+              const cur = partialToolCalls.get(idx) ?? {
+                id: tcDelta.id,
+                name: '',
+                arguments: '',
+              };
+              if (tcDelta.id) cur.id = tcDelta.id;
+              if (tcDelta.function?.name) cur.name += tcDelta.function.name;
+              if (tcDelta.function?.arguments) cur.arguments += tcDelta.function.arguments;
+              partialToolCalls.set(idx, cur);
+            }
+          }
+
+          const thinkingDelta = deltaObj?.reasoning_content ?? deltaObj?.reasoning;
+          if (thinkingDelta) {
+            yield { type: 'thinking', text: thinkingDelta };
+          }
+
+          const delta = deltaObj?.content;
+          if (delta) {
+            if (ttftMs === undefined) {
+              ttftMs = Date.now() - startedAt;
+            }
+            totalChars += delta.length;
+            yield { type: 'delta', text: delta };
+          }
+        }
+      }
+
+      const toolCalls = finalizeToolCalls();
+      if (toolCalls.length > 0) {
+        yield { type: 'tool_calls', calls: toolCalls };
+      }
+      const latencyMs = Date.now() - startedAt;
+      const estCompletion = completionTokens ?? Math.max(1, Math.round(totalChars / 4));
+      const tokensPerSec =
+        latencyMs > 0 ? Number(((estCompletion / latencyMs) * 1000).toFixed(1)) : undefined;
+      yield {
+        type: 'done',
+        promptTokens,
+        completionTokens: estCompletion,
+        tokensPerSec,
+        ttftMs,
+        latencyMs,
+      };
+    } catch (err) {
+      if (isAbortError(err)) {
+        yield { type: 'error', code: 'ABORTED', message: 'Generation stopped.' };
+      } else {
+        yield {
+          type: 'error',
+          code: 'API_ERROR',
+          message: err instanceof Error ? err.message : 'Cloud streaming failed.',
+        };
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+}

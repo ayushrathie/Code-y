@@ -1,0 +1,45 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+dist-test/
+out/
+*.vsix
+*.map
+
+# Environment & Secrets
+.env*
+.code-y/
+
+# OS & Packaging Caches / Artifacts
+.DS_Store
+*.log
+*.dmg
+*.app
+*.sha256
+.vscode-test/
+packaging/.cache/
+packaging/dist/
+
+# Unrelated root build-cache directories (excluded from public repo)
+/037ec6de83d19687/
+/096cabec3a091925/
+/11fdc3a70f41f621/
+/146c2b4aaa5c6461/
+/15cb362fc3536196/
+/2f635b1bfb84b2a2/
+/4bb0e9dcb1102036/
+/4f282b4356a25889/
+/6484e0774369b233/
+/65bb32c6465955fd/
+/8b506d250d8860dd/
+/93dbc6312a50b10c/
+/99451c82e9a0f094/
+/9bce2b4442826583/
+/b3de7cc6d01fd133/
+/c871968f7534a0e1/
+/d4c7fe174cd6b82c/
+/e286072d82fa3a1f/
+/e2ea59ee2c0afb9e/
+/ee435cdfd2cbae21/
+/f2d29d33d7437163/
+/fc5f011f859c0372/

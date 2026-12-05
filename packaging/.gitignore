@@ -1,0 +1,5 @@
+.cache/
+dist/
+*.dmg
+*.app
+.DS_Store

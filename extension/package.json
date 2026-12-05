@@ -1,0 +1,339 @@
+{
+  "name": "code-y",
+  "displayName": "Code-Y",
+  "description": "Offline-first AI coding assistant with local Ollama models and bring-your-own-key cloud routing.",
+  "version": "0.1.0",
+  "publisher": "code-y",
+  "author": {
+    "name": "Code-Y Contributors"
+  },
+  "license": "MIT",
+  "homepage": "https://codey.ratheefamily.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ayushrathie/Code-y.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ayushrathie/Code-y/issues"
+  },
+  "icon": "media/code-y-logo.png",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Programming Languages"
+  ],
+  "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  },
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:code-y.chatView",
+    "onCommand:code-y.ask",
+    "onCommand:code-y.focusChat",
+    "onCommand:code-y.toggleRightChat",
+    "onCommand:code-y.moveChatRight",
+    "onCommand:code-y.refreshModels",
+    "onCommand:code-y.setApiKey",
+    "onCommand:code-y.clearApiKey",
+    "onCommand:code-y.proposeCommit",
+    "onCommand:code-y.debugCommand",
+    "onCommand:code-y.showJournal",
+    "onCommand:code-y.showPermissionLog",
+    "onCommand:code-y.openProjectNotes",
+    "onCommand:code-y.optimizeOllama",
+    "onCommand:code-y.benchmarkModels",
+    "onCommand:code-y.createFolder",
+    "onCommand:code-y.startOllama",
+    "onCommand:code-y.stopOllama",
+    "onCommand:code-y.pullOllamaModel",
+    "onCommand:code-y.applyTheme",
+    "onCommand:code-y.showHome",
+    "onCommand:code-y.setupLocalModels",
+    "onCommand:code-y.sendFeedback"
+  ],
+  "contributes": {
+    "themes": [
+      {
+        "label": "Code-Y Obsidian Green",
+        "uiTheme": "vs-dark",
+        "path": "./themes/code-y-obsidian-green.json"
+      }
+    ],
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "code-y",
+          "title": "Code-Y",
+          "icon": "media/code-y-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "code-y": [
+        {
+          "type": "webview",
+          "id": "code-y.chatView",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "code-y.ask",
+        "title": "Code-Y: Ask"
+      },
+      {
+        "command": "code-y.focusChat",
+        "title": "Code-Y: Focus Chat"
+      },
+      {
+        "command": "code-y.toggleRightChat",
+        "title": "Code-Y: Toggle Right Chat Bar"
+      },
+      {
+        "command": "code-y.moveChatRight",
+        "title": "Code-Y: Move Chat to Right Side Bar"
+      },
+      {
+        "command": "code-y.refreshModels",
+        "title": "Code-Y: Refresh Local Models"
+      },
+      {
+        "command": "code-y.setApiKey",
+        "title": "Code-Y: Set API Key"
+      },
+      {
+        "command": "code-y.clearApiKey",
+        "title": "Code-Y: Clear API Key"
+      },
+      {
+        "command": "code-y.proposeCommit",
+        "title": "Code-Y: Propose Commit Message"
+      },
+      {
+        "command": "code-y.debugCommand",
+        "title": "Code-Y: Debug Failing Command"
+      },
+      {
+        "command": "code-y.showJournal",
+        "title": "Code-Y: Show Journal"
+      },
+      {
+        "command": "code-y.showPermissionLog",
+        "title": "Code-Y: Show Permission Log"
+      },
+      {
+        "command": "code-y.openProjectNotes",
+        "title": "Code-Y: Open Project Notes"
+      },
+      {
+        "command": "code-y.optimizeOllama",
+        "title": "Code-Y: Optimize Ollama"
+      },
+      {
+        "command": "code-y.benchmarkModels",
+        "title": "Code-Y: Benchmark Models"
+      },
+      {
+        "command": "code-y.createFolder",
+        "title": "Code-Y: New Folder",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "code-y.startOllama",
+        "title": "Code-Y: Start Ollama"
+      },
+      {
+        "command": "code-y.stopOllama",
+        "title": "Code-Y: Stop Ollama"
+      },
+      {
+        "command": "code-y.pullOllamaModel",
+        "title": "Code-Y: Pull Local Model"
+      },
+      {
+        "command": "code-y.applyTheme",
+        "title": "Code-Y: Apply Black & Neon Green Theme"
+      },
+      {
+        "command": "code-y.showHome",
+        "title": "Code-Y: Show Home"
+      },
+      {
+        "command": "code-y.setupLocalModels",
+        "title": "Code-Y: Setup Models for This Device"
+      },
+      {
+        "command": "code-y.sendFeedback",
+        "title": "Code-Y: Send Feedback / Report Issue"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "code-y.createFolder",
+          "group": "navigation@2"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "code-y.createFolder",
+          "when": "view == workbench.explorer.fileView",
+          "group": "navigation@2"
+        }
+      ],
+      "menubar/file": [
+        {
+          "command": "code-y.createFolder",
+          "group": "1_new@3"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "code-y.ask",
+        "key": "cmd+k",
+        "mac": "cmd+k",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "code-y.toggleRightChat",
+        "key": "cmd+l",
+        "mac": "cmd+l"
+      }
+    ],
+    "configuration": {
+      "title": "Code-Y",
+      "properties": {
+        "code-y.ollama.baseUrl": {
+          "type": "string",
+          "default": "http://localhost:11434",
+          "description": "Base URL for the local Ollama server."
+        },
+        "code-y.ollama.model": {
+          "type": "string",
+          "default": "",
+          "description": "Default local Ollama model name."
+        },
+        "code-y.ollama.keepAlive": {
+          "type": "string",
+          "default": "5m",
+          "description": "How long Ollama keeps the active model loaded in memory."
+        },
+        "code-y.ollama.think": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable extended internal reasoning tokens on thinking-capable Ollama models (e.g. Granite 4, Qwen 3.5). Keep off for faster coding and fewer token-limit cutoffs on 16 GB Macs."
+        },
+        "code-y.performance.numCtx": {
+          "type": "integer",
+          "default": 4096,
+          "minimum": 2048,
+          "maximum": 32768,
+          "description": "Default context window size sent to local models (4096 default; raised automatically when needed)."
+        },
+        "code-y.performance.numPredict": {
+          "type": "integer",
+          "default": 1024,
+          "minimum": 128,
+          "maximum": 8192,
+          "description": "Maximum tokens generated per response (small tasks cap lower at 300)."
+        },
+        "code-y.models.fast": {
+          "type": "string",
+          "default": "",
+          "description": "Optional fast local model (small/MoE) for comments, renames, commit messages, and journal summaries."
+        },
+        "code-y.models.quality": {
+          "type": "string",
+          "default": "",
+          "description": "Optional quality local model (7-8B coder) for real edits and debugging."
+        },
+        "code-y.models.singleLoadedOnly": {
+          "type": "boolean",
+          "default": true,
+          "description": "Unload previous local model before loading another to avoid RAM swap on 16 GB Macs."
+        },
+        "code-y.routing.mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "local",
+            "cloud"
+          ],
+          "default": "auto",
+          "description": "Default routing mode between local Ollama and cloud models."
+        },
+        "code-y.cloud.preset": {
+          "type": "string",
+          "enum": [
+            "custom",
+            "openrouter",
+            "groq",
+            "cerebras",
+            "deepseek",
+            "zai"
+          ],
+          "default": "openrouter",
+          "description": "Cloud endpoint preset for OpenAI-compatible APIs."
+        },
+        "code-y.cloud.baseUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Custom OpenAI-compatible base URL (leave blank to use the selected preset URL)."
+        },
+        "code-y.cloud.model": {
+          "type": "string",
+          "default": "",
+          "description": "Cloud model name (leave blank to use the selected preset default)."
+        },
+        "code-y.privacy.level": {
+          "type": "string",
+          "enum": [
+            "local-only",
+            "ask-before-cloud",
+            "allow-cloud"
+          ],
+          "default": "ask-before-cloud",
+          "description": "Controls whether requests may be sent to your configured cloud endpoint."
+        },
+        "code-y.privacy.sendJournalToCloud": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include local task journal summaries in cloud prompts (OFF by default)."
+        },
+        "code-y.permissions.mode": {
+          "type": "string",
+          "enum": ["read-only", "ask", "auto-edit"],
+          "default": "ask",
+          "description": "Agent tool permission mode: read-only, ask (default), or auto-edit."
+        },
+        "code-y.feedbackUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional public feedback or issue-tracker URL opened by Code-Y: Send Feedback."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.config.mjs",
+    "watch": "node esbuild.config.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test:compile": "tsc -p tsconfig.test.json",
+    "test": "npm run test:compile && node --test dist-test/test/*.test.js",
+    "package": "vsce package --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.0"
+  }
+}
