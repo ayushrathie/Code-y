@@ -12,7 +12,7 @@
   <meta property="og:description" content="Local AI coding for VS Code on Apple Silicon. Small tasks run on your Mac, hard ones use your own API key." />
   <meta property="og:url" content="https://codey.ratheefamily.com/" />
   <meta property="og:image" content="https://codey.ratheefamily.com/assets/screenshot.png" />
-  <meta property="og:image:alt" content="Code-Y sidebar in VS Code showing local Ollama routing and undoable diff controls" />
+  <meta property="og:image:alt" content="Code-Y inside VS Code showing the welcome screen, local Ollama controls, and chat sidebar" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Code-Y — Local AI coding for VS Code" />
   <meta name="twitter:description" content="Local AI coding for VS Code on Apple Silicon. Small tasks run on your Mac, hard ones use your own API key." />
@@ -140,10 +140,11 @@
 
     .screenshot-frame {
       margin: 0 auto;
-      max-width: 780px;
-      border-radius: 12px;
-      border: 1px solid var(--border);
-      background: var(--surface);
+      max-width: 820px;
+      border-radius: 14px;
+      border: 1px solid rgba(102, 238, 0, 0.34);
+      background: #020302;
+      box-shadow: 0 22px 54px rgba(0, 0, 0, 0.85), 0 0 34px rgba(102, 238, 0, 0.14);
       overflow: hidden;
     }
 
@@ -151,24 +152,6 @@
       display: block;
       width: 100%;
       height: auto;
-    }
-
-    .screenshot-placeholder {
-      padding: 40px 20px;
-      text-align: center;
-      border: 1px dashed rgba(102, 238, 0, 0.38);
-      border-radius: 10px;
-      margin: 10px;
-      background: linear-gradient(180deg, rgba(16, 24, 14, 0.85), rgba(8, 12, 7, 0.95));
-      color: var(--muted);
-      font-size: 14px;
-    }
-
-    .screenshot-placeholder strong {
-      display: block;
-      margin-bottom: 6px;
-      color: var(--green-hi);
-      font-size: 15px;
     }
 
     section {
@@ -464,13 +447,7 @@
         Local AI coding for VS Code on Apple Silicon. Small tasks run on your Mac, hard ones use your own API key.
       </p>
       <figure class="screenshot-frame">
-        <!-- Replace placeholder with docs/assets/screenshot.png once captured:
-        <img src="assets/screenshot.png" alt="Code-Y VS Code sidebar showing local Ollama chat, model routing, and undoable diff controls" width="1280" height="800" loading="eager" />
-        -->
-        <div class="screenshot-placeholder">
-          <strong>Screenshot placeholder (docs/assets/screenshot.png missing)</strong>
-          Add a compressed screenshot at <code>docs/assets/screenshot.png</code> and uncomment the <code>&lt;img&gt;</code> tag above to display the Code-Y sidebar preview.
-        </div>
+        <img src="assets/screenshot.png" alt="Code-Y inside VS Code showing the welcome screen, local Ollama controls, and chat sidebar" width="1024" height="665" loading="eager" />
       </figure>
     </header>
 
