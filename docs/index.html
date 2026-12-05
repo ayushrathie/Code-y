@@ -3,249 +3,670 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Code-Y — By Rathee Clan</title>
+  <meta name="color-scheme" content="dark" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline' 'self'; script-src 'sha256-uN9tbSn1+YWXwLhr6acIXQZfklh/XorPkXEP4IH6hq8='; base-uri 'none'; form-action 'none'" />
+  <title>Code-Y — Local AI coding for VS Code</title>
+  <meta name="description" content="Local AI coding for VS Code on Apple Silicon. Small tasks run on your Mac via Ollama, hard ones use your own API key." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Code-Y — Local AI coding for VS Code" />
+  <meta property="og:description" content="Local AI coding for VS Code on Apple Silicon. Small tasks run on your Mac, hard ones use your own API key." />
+  <meta property="og:url" content="https://codey.ratheefamily.com/" />
+  <meta property="og:image" content="https://codey.ratheefamily.com/assets/screenshot.png" />
+  <meta property="og:image:alt" content="Code-Y sidebar in VS Code showing local Ollama routing and undoable diff controls" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Code-Y — Local AI coding for VS Code" />
+  <meta name="twitter:description" content="Local AI coding for VS Code on Apple Silicon. Small tasks run on your Mac, hard ones use your own API key." />
+  <meta name="twitter:image" content="https://codey.ratheefamily.com/assets/screenshot.png" />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <link rel="icon" type="image/png" href="favicon.png" />
   <style>
     :root {
       color-scheme: dark;
       --bg: #000000;
-      --surface: #080c07;
-      --surface-2: #0e140c;
-      --border: #192416;
+      --surface: #090d08;
+      --surface-2: #10180e;
+      --border: #202e1c;
+      --border-hi: rgba(102, 238, 0, 0.45);
       --green: #66ee00;
       --green-hi: #b4ff70;
       --text: #eef5eb;
-      --muted: #8c9c86;
+      --body: #d4e0d0;
+      --muted: #9eb098;
     }
-    * { box-sizing: border-box; }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
     body {
       margin: 0;
       background: var(--bg);
       color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+      font-size: 16px;
       line-height: 1.6;
+      -webkit-text-size-adjust: 100%;
     }
+
+    a {
+      color: var(--green-hi);
+      text-underline-offset: 3px;
+    }
+
+    a:hover {
+      color: var(--green);
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--green-hi);
+      outline-offset: 3px;
+      border-radius: 4px;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: 12px;
+      z-index: 100;
+      padding: 10px 16px;
+      background: var(--green);
+      color: #000000;
+      font-weight: 700;
+      text-decoration: none;
+      border-radius: 8px;
+    }
+
+    .skip-link:focus {
+      left: 16px;
+    }
+
     .wrap {
-      max-width: 860px;
+      width: 100%;
+      max-width: 880px;
       margin: 0 auto;
-      padding: 48px 24px 72px;
+      padding: 32px 18px 64px;
     }
-    header {
+
+    header.hero {
       text-align: center;
-      padding: 40px 0 36px;
+      padding: 28px 0 36px;
       border-bottom: 1px solid var(--border);
     }
+
     .emblem {
       width: 68px;
       height: 68px;
-      margin: 0 auto 22px;
+      margin: 0 auto 20px;
       border-radius: 18px;
-      border: 1px solid rgba(102, 238, 0, 0.48);
-      background: linear-gradient(145deg, #090e07 0%, #020302 100%);
-      box-shadow: 0 0 28px rgba(102, 238, 0, 0.22), inset 0 0 14px rgba(102, 238, 0, 0.08);
+      border: 1px solid var(--border-hi);
+      background: linear-gradient(145deg, #0b1109 0%, #020302 100%);
+      box-shadow: 0 0 28px rgba(102, 238, 0, 0.2), inset 0 0 14px rgba(102, 238, 0, 0.08);
       display: flex;
       align-items: center;
       justify-content: center;
     }
+
     h1 {
       margin: 0;
-      font-size: clamp(42px, 7vw, 60px);
+      font-size: clamp(40px, 8vw, 60px);
       font-weight: 800;
+      line-height: 1.08;
       letter-spacing: -0.025em;
       background: linear-gradient(90deg, #66ee00, #ccff99, #66ee00);
       -webkit-background-clip: text;
       background-clip: text;
       color: transparent;
     }
+
     .byline {
-      margin: 10px 0 18px;
-      font-size: 15px;
-      letter-spacing: 0.16em;
-      text-transform: uppercase;
-      color: #ffffff;
-    }
-    .tagline {
-      max-width: 580px;
-      margin: 0 auto 28px;
-      color: var(--muted);
-      font-size: 16px;
-    }
-    .install-box {
-      max-width: 640px;
-      margin: 0 auto 20px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      background: var(--surface);
-      border: 1px solid rgba(102, 238, 0, 0.42);
-      border-radius: 10px;
-      padding: 10px 14px;
-      box-shadow: 0 0 20px rgba(102, 238, 0, 0.12);
-    }
-    .install-box code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
-      font-size: 13px;
-      color: var(--green-hi);
-      overflow-x: auto;
-      white-space: nowrap;
-    }
-    .btn {
-      display: inline-block;
-      padding: 8px 16px;
-      border-radius: 7px;
-      font-size: 13px;
+      margin: 10px 0 16px;
+      font-size: 14px;
       font-weight: 600;
-      text-decoration: none;
-      border: 1px solid var(--border);
-      background: var(--surface-2);
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
       color: var(--text);
-      cursor: pointer;
-      white-space: nowrap;
     }
-    .btn.primary {
-      background: var(--green);
-      color: #000000;
-      border-color: var(--green);
+
+    .pitch {
+      max-width: 600px;
+      margin: 0 auto 28px;
+      font-size: 17px;
+      color: var(--body);
     }
-    .btn:hover { border-color: var(--green); }
-    .links {
-      display: flex;
-      gap: 12px;
-      justify-content: center;
-      flex-wrap: wrap;
-      margin-top: 14px;
+
+    .screenshot-frame {
+      margin: 0 auto;
+      max-width: 780px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      overflow: hidden;
     }
+
+    .screenshot-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .screenshot-placeholder {
+      padding: 40px 20px;
+      text-align: center;
+      border: 1px dashed rgba(102, 238, 0, 0.38);
+      border-radius: 10px;
+      margin: 10px;
+      background: linear-gradient(180deg, rgba(16, 24, 14, 0.85), rgba(8, 12, 7, 0.95));
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .screenshot-placeholder strong {
+      display: block;
+      margin-bottom: 6px;
+      color: var(--green-hi);
+      font-size: 15px;
+    }
+
     section {
-      margin-top: 38px;
+      margin-top: 42px;
     }
+
     h2 {
-      font-size: 18px;
+      margin: 0 0 14px;
+      font-size: 20px;
+      font-weight: 700;
       color: var(--green);
-      margin-bottom: 12px;
+      letter-spacing: -0.01em;
     }
+
+    h3 {
+      margin: 0 0 8px;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--green-hi);
+    }
+
+    p {
+      margin: 0;
+      color: var(--body);
+      font-size: 14.5px;
+    }
+
     .grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
       gap: 14px;
     }
+
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 16px 18px;
+      padding: 18px;
+      min-width: 0;
     }
-    .card h3 {
-      margin: 0 0 6px;
-      font-size: 14.5px;
-      color: var(--green-hi);
-    }
-    .card p, li {
-      margin: 0;
-      font-size: 13.5px;
-      color: #c8d6c3;
-    }
+
     ul {
       margin: 0;
-      padding-left: 18px;
+      padding-left: 20px;
       display: grid;
-      gap: 6px;
+      gap: 8px;
     }
+
+    li {
+      font-size: 14.5px;
+      color: var(--body);
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+      color: var(--green-hi);
+      background: rgba(102, 238, 0, 0.08);
+      padding: 1px 5px;
+      border-radius: 4px;
+      word-break: break-word;
+    }
+
+    .note {
+      margin-top: 12px;
+      font-size: 14px;
+      color: var(--text);
+    }
+
+    .install-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border-hi);
+      border-radius: 10px;
+      padding: 12px 14px;
+      box-shadow: 0 0 22px rgba(102, 238, 0, 0.1);
+      min-width: 0;
+    }
+
+    .install-box pre {
+      margin: 0;
+      min-width: 0;
+      flex: 1;
+      overflow-x: auto;
+    }
+
+    .install-box code {
+      display: block;
+      background: transparent;
+      padding: 0;
+      white-space: nowrap;
+      word-break: normal;
+      font-size: 13.5px;
+      color: var(--green-hi);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 9px 16px;
+      border-radius: 7px;
+      font-size: 13.5px;
+      font-weight: 700;
+      text-decoration: none;
+      border: 1px solid var(--green);
+      background: var(--green);
+      color: #000000;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background-color 0.15s ease, transform 0.1s ease;
+    }
+
+    .btn:hover {
+      background: var(--green-hi);
+      border-color: var(--green-hi);
+    }
+
+    .btn:active {
+      transform: translateY(1px);
+    }
+
+    .copy-status {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    .release-meta {
+      margin: 10px 0 18px;
+      font-size: 13.5px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+      align-items: center;
+    }
+
+    .subgrid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 14px;
+    }
+
+    th,
+    td {
+      padding: 13px 16px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    tr:last-child th,
+    tr:last-child td {
+      border-bottom: 0;
+    }
+
+    thead th {
+      font-size: 12.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--green);
+      background: var(--surface-2);
+    }
+
+    tbody th {
+      color: var(--green-hi);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    tbody td {
+      color: var(--body);
+    }
+
+    .faq-list {
+      display: grid;
+      gap: 10px;
+    }
+
+    details {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 18px;
+    }
+
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 15px;
+      color: var(--text);
+      list-style-position: inside;
+    }
+
+    details[open] summary {
+      color: var(--green-hi);
+      margin-bottom: 8px;
+    }
+
+    .about-links {
+      margin-top: 10px;
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
+      font-size: 14px;
+    }
+
     footer {
       margin-top: 48px;
-      padding-top: 20px;
+      padding-top: 22px;
       border-top: 1px solid var(--border);
       text-align: center;
-      font-size: 12.5px;
+      font-size: 13px;
       color: var(--muted);
+      display: grid;
+      gap: 8px;
     }
-    footer a { color: var(--green-hi); text-decoration: none; }
+
+    .footer-links {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+    }
+
+    @media (max-width: 520px) {
+      .wrap {
+        padding: 24px 14px 52px;
+      }
+
+      .install-box {
+        flex-direction: column;
+        align-items: stretch;
+      }
+
+      .btn {
+        width: 100%;
+      }
+
+      tbody th {
+        white-space: normal;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+
+      *,
+      *::before,
+      *::after {
+        transition-duration: 0.001ms !important;
+        animation-duration: 0.001ms !important;
+      }
+    }
   </style>
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <div class="wrap">
-    <header>
+    <header class="hero">
       <div class="emblem" aria-hidden="true">
         <svg width="36" height="36" viewBox="0 0 36 36" fill="none">
-          <path d="M9.5 9L18 18.8L26.5 9" stroke="#66EE00" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M18 18.8V28" stroke="#B4FF70" stroke-width="3.4" stroke-linecap="round"/>
+          <path d="M9.5 9L18 18.8L26.5 9" stroke="#66EE00" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M18 18.8V28" stroke="#B4FF70" stroke-width="3.4" stroke-linecap="round" />
         </svg>
       </div>
       <h1>Code-Y</h1>
-      <div class="byline">By Rathee Clan</div>
-      <p class="tagline">
-        Offline-first VS Code AI coding assistant for Apple Silicon Macs — fast local edits via Ollama, optional BYO-key cloud escalation, and zero telemetry.
+      <p class="byline">By Ayush Rathee</p>
+      <p class="pitch">
+        Local AI coding for VS Code on Apple Silicon. Small tasks run on your Mac, hard ones use your own API key.
       </p>
-      <div class="install-box">
-        <code id="installCmd">curl -fsSL https://codey.ratheefamily.com/install.sh | bash</code>
-        <button id="copyBtn" class="btn primary" type="button">Copy</button>
-      </div>
-      <div class="links">
-        <a class="btn" href="https://github.com/ayushrathie/Code-y" rel="noopener">GitHub Repository</a>
-        <a class="btn" href="https://github.com/ayushrathie/Code-y/releases/latest" rel="noopener">Latest Releases (.vsix)</a>
-      </div>
+      <figure class="screenshot-frame">
+        <!-- Replace placeholder with docs/assets/screenshot.png once captured:
+        <img src="assets/screenshot.png" alt="Code-Y VS Code sidebar showing local Ollama chat, model routing, and undoable diff controls" width="1280" height="800" loading="eager" />
+        -->
+        <div class="screenshot-placeholder">
+          <strong>Screenshot placeholder (docs/assets/screenshot.png missing)</strong>
+          Add a compressed screenshot at <code>docs/assets/screenshot.png</code> and uncomment the <code>&lt;img&gt;</code> tag above to display the Code-Y sidebar preview.
+        </div>
+      </figure>
     </header>
 
-    <section>
-      <h2>Requirements</h2>
-      <div class="card">
-        <ul>
-          <li>macOS on Apple Silicon (<code>arm64</code>) with <strong>16 GB RAM or more</strong></li>
-          <li>VS Code (<code>^1.85.0</code>), VSCodium, or Antigravity</li>
-          <li><a href="https://ollama.com/" style="color:#b4ff70;">Ollama</a> (installed automatically via Homebrew if missing)</li>
-        </ul>
-      </div>
-    </section>
+    <main id="main">
+      <section aria-labelledby="how-heading">
+        <h2 id="how-heading">How it works</h2>
+        <div class="grid">
+          <article class="card">
+            <h3>Local first for small tasks</h3>
+            <p>Short edits, comments, and single-file fixes run locally through Ollama on your Mac, keeping routine tasks private and offline-capable once the model is downloaded.</p>
+          </article>
+          <article class="card">
+            <h3>Your own key for hard tasks</h3>
+            <p>Attach an API key for OpenRouter, Groq, Cerebras, DeepSeek, or a custom OpenAI-compatible endpoint when tackling large refactors or escalations.</p>
+          </article>
+          <article class="card">
+            <h3>Safe agent &amp; diff controls</h3>
+            <p>Edits are undoable, and Ask mode approves each change. Workspace boundary checks and secret redaction run before logging.</p>
+          </article>
+        </div>
+      </section>
 
-    <section>
-      <h2>How It Works</h2>
-      <div class="grid">
+      <section aria-labelledby="installer-heading">
+        <h2 id="installer-heading">What the installer does</h2>
         <div class="card">
-          <h3>Local First for Small Tasks</h3>
-          <p>Short edits, comments, and single-file fixes run locally via Ollama on your Mac—fast, free, and completely offline.</p>
+          <ul>
+            <li>Checks for Apple Silicon and 16 GB or more RAM</li>
+            <li>Downloads <code>code-y.vsix</code> from GitHub Releases and verifies its SHA-256</li>
+            <li>Installs the extension into VS Code, VSCodium or Antigravity if found</li>
+            <li>Installs Ollama through Homebrew if missing and pulls one model</li>
+          </ul>
+          <p class="note">
+            No sudo. Read the script before running it:
+            <a href="https://github.com/ayushrathie/Code-y/blob/main/docs/install.sh" target="_blank" rel="noopener noreferrer">view docs/install.sh on GitHub</a>.
+          </p>
         </div>
-        <div class="card">
-          <h3>Your Own Key for Hard Tasks</h3>
-          <p>Attach an API key for OpenRouter, Groq, Cerebras, DeepSeek, or custom endpoints when tackling large refactors or escalations.</p>
-        </div>
-        <div class="card">
-          <h3>Safe Agent &amp; Diff Controls</h3>
-          <p>Every workspace edit shows clear previews or approval cards with undo support, symlink checks, and secret redaction.</p>
-        </div>
-      </div>
-    </section>
+      </section>
 
-    <section>
-      <h2>Privacy</h2>
-      <div class="card">
-        <ul>
-          <li><strong>No telemetry or trackers:</strong> Zero analytics or usage collection anywhere in the extension or installer.</li>
-          <li><strong>Keychain storage:</strong> Cloud API keys are kept exclusively in VS Code <code>SecretStorage</code> (macOS Keychain).</li>
-          <li><strong>On-device memory:</strong> Your local Task Journal and permission audit logs stay strictly on your machine.</li>
-        </ul>
-      </div>
-    </section>
+      <section aria-labelledby="install-heading">
+        <h2 id="install-heading">Install</h2>
+        <div class="install-box">
+          <pre><code id="installCmd">curl -fsSL https://codey.ratheefamily.com/install.sh | bash</code></pre>
+          <button id="copyBtn" class="btn" type="button" aria-label="Copy install command to clipboard">Copy</button>
+          <span id="copyStatus" class="copy-status" role="status" aria-live="polite"></span>
+        </div>
+        <!-- TODO: Update version and release date on each release -->
+        <p class="release-meta">
+          <span>Latest release: <strong>v0.1.0</strong> (2026-12-05)</span>
+          <a href="https://github.com/ayushrathie/Code-y/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>
+        </p>
+
+        <div class="subgrid">
+          <div class="card">
+            <h3>Requirements</h3>
+            <ul>
+              <li>macOS on Apple Silicon (<code>arm64</code>) with 16 GB RAM or more</li>
+              <li>VS Code (<code>^1.85.0</code>), VSCodium, or Antigravity</li>
+              <li>Homebrew (to install <a href="https://ollama.com/" target="_blank" rel="noopener noreferrer">Ollama</a> if missing) or an existing Ollama install</li>
+            </ul>
+          </div>
+          <div class="card">
+            <h3>Uninstall</h3>
+            <ul>
+              <li>Remove the extension: <code>code --uninstall-extension code-y.code-y</code> (or use <code>codium</code> / <code>antigravity</code>)</li>
+              <li>Remove a downloaded model: <code>ollama rm &lt;model&gt;</code> (for example <code>ollama rm granite4.2:8b</code>)</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section aria-labelledby="leaves-heading">
+        <h2 id="leaves-heading">What leaves your machine</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Mode / Step</th>
+                <th scope="col">Data sent</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Local mode</th>
+                <td>Nothing. Prompts and code stay on your Mac.</td>
+              </tr>
+              <tr>
+                <th scope="row">Cloud mode (your key)</th>
+                <td>The prompt and the code context you send, to the provider you configured, using your key.</td>
+              </tr>
+              <tr>
+                <th scope="row">Install</th>
+                <td>Downloads only (the extension from GitHub, Ollama from Homebrew, the model from Ollama).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="privacy-heading">
+        <h2 id="privacy-heading">Privacy and memory</h2>
+        <div class="card">
+          <ul>
+            <li>Code-Y collects no analytics or usage data.</li>
+            <li>Cloud API keys live in VS Code <code>SecretStorage</code> (macOS Keychain).</li>
+            <li>The Task Journal and permission log stay on your machine.</li>
+            <li>Local tasks work offline once the model is downloaded.</li>
+          </ul>
+        </div>
+      </section>
+
+      <section aria-labelledby="faq-heading">
+        <h2 id="faq-heading">FAQ</h2>
+        <div class="faq-list">
+          <details>
+            <summary>Does my code leave my machine?</summary>
+            <p>Not in Local mode: prompts and files stay on your Mac via <code>localhost:11434</code>. In Cloud mode, or when you approve a cloud escalation, Code-Y sends only the prompt and selected code context to the provider URL you configured using your own API key.</p>
+          </details>
+          <details>
+            <summary>How do I uninstall?</summary>
+            <p>Run <code>code --uninstall-extension code-y.code-y</code> (replace <code>code</code> with <code>codium</code> or <code>antigravity</code> if needed), then run <code>ollama rm granite4.2:8b</code> (or <code>ollama rm &lt;model&gt;</code> for whichever model you pulled).</p>
+          </details>
+          <details>
+            <summary>Which models does it use?</summary>
+            <p>The installer pulls <code>granite4.2:8b</code> by default unless you set <code>CODEY_MODEL</code>, and Code-Y supports local Ollama models such as <code>qwen2.5-coder:3b</code>. For cloud tasks, it routes through OpenRouter, Groq, Cerebras, DeepSeek, or custom OpenAI-compatible endpoints using your own key.</p>
+          </details>
+          <details>
+            <summary>Which Macs are supported?</summary>
+            <p>Apple Silicon (<code>arm64</code>) Macs with 16 GB or more unified memory running macOS. The installer stops on Intel Macs or sub-16 GB machines so local models do not exhaust memory.</p>
+          </details>
+        </div>
+      </section>
+
+      <section aria-labelledby="about-heading">
+        <h2 id="about-heading">About</h2>
+        <div class="card">
+          <p>Built by Ayush Rathee, a maths student building local-first developer tools.</p>
+          <div class="about-links">
+            <a href="https://x.com/ayushrathie" target="_blank" rel="noopener noreferrer">X (@ayushrathie)</a>
+            <a href="https://github.com/ayushrathie" target="_blank" rel="noopener noreferrer">GitHub (@ayushrathie)</a>
+          </div>
+        </div>
+      </section>
+    </main>
 
     <footer>
-      <a href="https://github.com/ayushrathie/Code-y">github.com/ayushrathie/Code-y</a> · MIT License
+      <div class="footer-links">
+        <a href="https://github.com/ayushrathie/Code-y" target="_blank" rel="noopener noreferrer">GitHub Repo</a>
+        <a href="https://github.com/ayushrathie/Code-y/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/ayushrathie/Code-y/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+      </div>
+      <p>Report security issues privately via GitHub Security Advisories on the repository without posting API keys.</p>
     </footer>
   </div>
-  <script>
-    (function () {
-      var btn = document.getElementById('copyBtn');
-      var cmd = document.getElementById('installCmd');
-      if (!btn || !cmd) return;
-      btn.addEventListener('click', function () {
-        var text = cmd.textContent || '';
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(function () {
-            btn.textContent = 'Copied';
-            setTimeout(function () { btn.textContent = 'Copy'; }, 1800);
-          });
-        }
+  <script>(function () {
+  var btn = document.getElementById('copyBtn');
+  var cmd = document.getElementById('installCmd');
+  var status = document.getElementById('copyStatus');
+  if (!btn || !cmd) return;
+
+  function markCopied() {
+    btn.textContent = 'Copied';
+    if (status) status.textContent = 'Install command copied to clipboard.';
+    window.setTimeout(function () {
+      btn.textContent = 'Copy';
+      if (status) status.textContent = '';
+    }, 1800);
+  }
+
+  function fallbackCopy(text) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.className = 'copy-status';
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch (_) {
+      ok = false;
+    }
+    document.body.removeChild(area);
+    if (ok) markCopied();
+  }
+
+  btn.addEventListener('click', function () {
+    var text = (cmd.textContent || '').trim();
+    if (!text) return;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(markCopied, function () {
+        fallbackCopy(text);
       });
-    })();
-  </script>
+    } else {
+      fallbackCopy(text);
+    }
+  });
+})();</script>
 </body>
 </html>
