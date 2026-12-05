@@ -1,0 +1,67 @@
+name: Release Code-Y
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Install extension dependencies
+        working-directory: extension
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: extension
+        run: npm run typecheck
+
+      - name: Build bundle
+        working-directory: extension
+        run: npm run build
+
+      - name: Run unit tests
+        working-directory: extension
+        run: npm test
+
+      - name: Package VSIX and SHA-256 checksum
+        working-directory: extension
+        run: |
+          npx @vscode/vsce package --allow-missing-repository -o ../code-y.vsix
+          cd ..
+          sha256sum code-y.vsix > code-y.vsix.sha256
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            code-y.vsix
+            code-y.vsix.sha256
+
+      - name: Publish to Open VSX (optional)
+        if: ${{ env.OVSX_TOKEN != '' }}
+        env:
+          OVSX_TOKEN: ${{ secrets.OVSX_TOKEN }}
+        run: npx --yes ovsx publish code-y.vsix -p "${OVSX_TOKEN}"
+
+      - name: Publish to VS Code Marketplace (optional)
+        if: ${{ env.VSCE_PAT != '' }}
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: npx --yes @vscode/vsce publish --packagePath code-y.vsix -p "${VSCE_PAT}"

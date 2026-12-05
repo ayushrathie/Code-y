@@ -28,7 +28,6 @@ function makePngChunk(type, data) {
 }
 
 function renderIconPng(size) {
-  const scale = size / 1024;
   const pixels = Buffer.alloc(size * size * 4);
 
   function blendPixel(x, y, r, g, b, a) {
@@ -52,58 +51,71 @@ function renderIconPng(size) {
     return Math.hypot(px - cx, py - cy);
   }
 
-  const margin = 76 * scale;
-  const radius = 210 * scale;
-  const minC = margin + radius;
-  const maxC = size - margin - radius;
-  const half = size * 0.5;
+  // Exact geometry matching HomeViewProvider's 36x36 emblem (scaled up with outer squircle margin)
+  const pad = size * 0.075;
+  const boxSize = size - pad * 2;
+  const radius = boxSize * (18 / 68);
+  const minC = pad + radius;
+  const maxC = size - pad - radius;
+  const borderWidth = Math.max(1.8, size * 0.022);
 
-  // Pitch-black obsidian backdrop with subtle radial sparkling #66EE00 energy and crisp neon rim
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const cx = Math.max(minC, Math.min(maxC, x));
       const cy = Math.max(minC, Math.min(maxC, y));
       const d = Math.hypot(x - cx, y - cy);
-      if (d <= radius + 1.5) {
+
+      // Soft outer green aura matching Home screen box-shadow: 0 0 28px rgba(102, 238, 0, 0.22)
+      if (d > radius && d <= radius + pad * 0.9) {
+        const glow = Math.pow(1 - (d - radius) / (pad * 0.9), 2) * 85;
+        blendPixel(x, y, 102, 238, 0, Math.round(glow));
+      }
+
+      if (d <= radius + 1.2) {
         const aa = Math.max(0, Math.min(1, radius + 1 - d));
-        const radial = Math.max(0, 1 - Math.hypot(x - half, y - half * 0.92) / (size * 0.48));
-        const bgR = Math.round(2 + radial * 10);
-        const bgG = Math.round(3 + radial * 24);
-        const bgB = Math.round(2 + radial * 4);
+        // Diagonal dark backdrop gradient #090e07 -> #020302
+        const t = (x + y) / (2 * size);
+        const bgR = Math.round(9 - t * 7);
+        const bgG = Math.round(14 - t * 11);
+        const bgB = Math.round(7 - t * 5);
         blendPixel(x, y, bgR, bgG, bgB, Math.round(aa * 255));
 
-        // Inner sparkling #66EE00 rim glow
+        // Crisp 1px-equivalent green border rgba(102, 238, 0, 0.58)
         const edgeDist = radius - d;
-        if (edgeDist >= 0 && edgeDist <= 20 * scale) {
-          const ringAlpha = Math.max(0, 1 - Math.abs(edgeDist - 7 * scale) / (10 * scale));
-          blendPixel(x, y, 102, 238, 0, Math.round(ringAlpha * 175 * aa));
+        if (edgeDist >= 0 && edgeDist <= borderWidth + 1) {
+          const borderAa = Math.max(0, Math.min(1, borderWidth + 0.6 - Math.abs(edgeDist - borderWidth * 0.5)));
+          blendPixel(x, y, 102, 238, 0, Math.round(borderAa * 175 * aa));
         }
       }
     }
   }
 
-  function drawGlowSegment(x1, y1, x2, y2, thickness, r, g, b, glowSize = 40) {
-    const sx1 = x1 * scale;
-    const sy1 = y1 * scale;
-    const sx2 = x2 * scale;
-    const sy2 = y2 * scale;
-    const st = Math.max(1.2, thickness * scale);
-    const sg = glowSize * scale;
-    const pad = Math.ceil(st + sg + 4);
-    const xMin = Math.max(0, Math.floor(Math.min(sx1, sx2) - pad));
-    const xMax = Math.min(size - 1, Math.ceil(Math.max(sx1, sx2) + pad));
-    const yMin = Math.max(0, Math.floor(Math.min(sy1, sy2) - pad));
-    const yMax = Math.min(size - 1, Math.ceil(Math.max(sy1, sy2) + pad));
+  // Map 36x36 Home emblem viewBox centered inside the squircle
+  const innerOrigin = pad + boxSize * 0.14;
+  const innerSpan = boxSize * 0.72;
+  const mapCoord = (v) => innerOrigin + (v / 36) * innerSpan;
+  const strokeHalf = (3.4 / 36) * innerSpan * 0.55;
 
-    for (let y = yMin; y <= yMax; y++) {
-      for (let x = xMin; x <= xMax; x++) {
+  function drawEmblemStroke(x1, y1, x2, y2, r, g, b) {
+    const sx1 = mapCoord(x1);
+    const sy1 = mapCoord(y1);
+    const sx2 = mapCoord(x2);
+    const sy2 = mapCoord(y2);
+    const sg = strokeHalf * 1.4;
+    const minX = Math.max(0, Math.floor(Math.min(sx1, sx2) - strokeHalf - sg - 3));
+    const maxX = Math.min(size - 1, Math.ceil(Math.max(sx1, sx2) + strokeHalf + sg + 3));
+    const minY = Math.max(0, Math.floor(Math.min(sy1, sy2) - strokeHalf - sg - 3));
+    const maxY = Math.min(size - 1, Math.ceil(Math.max(sy1, sy2) + strokeHalf + sg + 3));
+
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
         const dist = distToSegment(x, y, sx1, sy1, sx2, sy2);
-        if (dist <= st + sg) {
-          if (dist > st) {
-            const gAlpha = Math.pow(1 - (dist - st) / sg, 2.2) * 110;
+        if (dist <= strokeHalf + sg) {
+          if (dist > strokeHalf) {
+            const gAlpha = Math.pow(1 - (dist - strokeHalf) / sg, 2.2) * 55;
             blendPixel(x, y, 102, 238, 0, Math.round(gAlpha));
           } else {
-            const aa = Math.max(0, Math.min(1, st + 1 - dist));
+            const aa = Math.max(0, Math.min(1, strokeHalf + 1 - dist));
             blendPixel(x, y, r, g, b, Math.round(aa * 255));
           }
         }
@@ -111,21 +123,12 @@ function renderIconPng(size) {
     }
   }
 
-  // Flagship bold "Y" monogram in luminous #66EE00 with crisp specular highlight core
-  drawGlowSegment(275, 270, 512, 535, 58, 102, 238, 0, 54);
-  drawGlowSegment(749, 270, 512, 535, 58, 102, 238, 0, 54);
-  drawGlowSegment(512, 535, 512, 775, 58, 102, 238, 0, 54);
-
-  // Sparkling highlight core inside the Y strokes
-  drawGlowSegment(275, 270, 512, 535, 20, 215, 255, 175, 10);
-  drawGlowSegment(749, 270, 512, 535, 20, 215, 255, 175, 10);
-  drawGlowSegment(512, 535, 512, 775, 20, 215, 255, 175, 10);
-
-  // Subtle code-bracket accents flanking the Y in bright lime
-  drawGlowSegment(215, 445, 165, 512, 22, 163, 255, 77, 18);
-  drawGlowSegment(165, 512, 215, 579, 22, 163, 255, 77, 18);
-  drawGlowSegment(809, 445, 859, 512, 22, 163, 255, 77, 18);
-  drawGlowSegment(859, 512, 809, 579, 22, 163, 255, 77, 18);
+  // Exact paths from homeViewProvider.ts:
+  // Upper V: (9.5, 9) -> (18, 18.8) -> (26.5, 9) in #66EE00
+  drawEmblemStroke(9.5, 9, 18, 18.8, 102, 238, 0);
+  drawEmblemStroke(26.5, 9, 18, 18.8, 102, 238, 0);
+  // Lower stem: (18, 18.8) -> (18, 28) in #B4FF70
+  drawEmblemStroke(18, 18.8, 18, 28, 180, 255, 112);
 
   const rawRows = Buffer.alloc(size * (1 + size * 4));
   for (let y = 0; y < size; y++) {

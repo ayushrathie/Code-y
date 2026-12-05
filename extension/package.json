@@ -54,7 +54,8 @@
     "onCommand:code-y.applyTheme",
     "onCommand:code-y.showHome",
     "onCommand:code-y.setupLocalModels",
-    "onCommand:code-y.sendFeedback"
+    "onCommand:code-y.sendFeedback",
+    "onCommand:code-y.checkUpdates"
   ],
   "contributes": {
     "themes": [
@@ -171,6 +172,10 @@
       {
         "command": "code-y.sendFeedback",
         "title": "Code-Y: Send Feedback / Report Issue"
+      },
+      {
+        "command": "code-y.checkUpdates",
+        "title": "Code-Y: Check for Updates"
       }
     ],
     "menus": {
@@ -317,6 +322,11 @@
           "type": "string",
           "default": "",
           "description": "Optional public feedback or issue-tracker URL opened by Code-Y: Send Feedback."
+        },
+        "code-y.updates.check": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in daily check for new Code-Y GitHub Releases (off by default; sends no identifiers)."
         }
       }
     }

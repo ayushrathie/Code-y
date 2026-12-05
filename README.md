@@ -37,7 +37,7 @@ curl -fsSL https://codey.ratheefamily.com/install.sh | bash
 
 - **Extension source:** [`extension/`](extension/README.md) (`npm install && npm run typecheck && npm run build && npm test`)
 - **macOS `.app` / `.dmg` packaging:** [`packaging/`](packaging/README.md) (`./packaging/build-mac.sh`)
-- **Static release site:** [`website/index.html`](website/index.html)
+- **Static release site (GitHub Pages):** [`docs/index.html`](docs/index.html) (`docs/install.sh`, `docs/CNAME`)
 
 ## License
 

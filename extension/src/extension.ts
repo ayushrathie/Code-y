@@ -38,6 +38,7 @@ import {
   buildOllamaInstallCommand,
   detectDeviceHardware,
 } from './actions/hardwareProfile';
+import { checkForUpdate, INSTALL_COMMAND } from './actions/updateChecker';
 import { resolveSafeWorkspacePath } from './actions/pathSafety';
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -520,7 +521,87 @@ export function activate(context: vscode.ExtensionContext): void {
       wrapCommand('code-y.showHome', () => {
         homeView.show();
       }),
+      wrapCommand('code-y.checkUpdates', async () => {
+        const res = await checkForUpdate({
+          currentVersion: String(context.extension.packageJSON.version ?? '0.1.0'),
+          force: true,
+        });
+        if (res.updateAvailable && res.latestTag) {
+          const picked = await vscode.window.showInformationMessage(
+            `Update available: ${res.latestTag}`,
+            'Install Update',
+            'Later',
+          );
+          if (picked === 'Install Update') {
+            const confirm = await vscode.window.showInformationMessage(
+              `Run this command in Terminal?\n${INSTALL_COMMAND}`,
+              { modal: true },
+              'Run Command',
+            );
+            if (confirm === 'Run Command') {
+              const term = vscode.window.createTerminal('Code-Y: Update');
+              term.show();
+              term.sendText(INSTALL_COMMAND);
+            }
+          }
+        } else {
+          void vscode.window.showInformationMessage('Code-Y is up to date.');
+        }
+      }),
     );
+
+    // Opt-in daily update check (default OFF; ask once on first run)
+    const updateOptInAskedKey = 'code-y.updates.optInAsked';
+    const lastUpdateCheckKey = 'code-y.updates.lastCheckAt';
+    void (async () => {
+      const cfg = vscode.workspace.getConfiguration('code-y');
+      let enabled = cfg.get<boolean>('updates.check', false);
+      if (!context.globalState.get<boolean>(updateOptInAskedKey, false)) {
+        await context.globalState.update(updateOptInAskedKey, true);
+        if (!enabled) {
+          const choice = await vscode.window.showInformationMessage(
+            'Enable daily opt-in check for new Code-Y releases on GitHub? (Off by default; sends no identifiers.)',
+            'Enable',
+            'Keep Off',
+          );
+          if (choice === 'Enable') {
+            await cfg.update('updates.check', true, vscode.ConfigurationTarget.Global);
+            enabled = true;
+          }
+        }
+      }
+
+      if (!enabled) {
+        return;
+      }
+
+      const lastCheckIso = context.globalState.get<string>(lastUpdateCheckKey);
+      const res = await checkForUpdate({
+        currentVersion: String(context.extension.packageJSON.version ?? '0.1.0'),
+        lastCheckIso,
+      });
+      if (res.checked) {
+        await context.globalState.update(lastUpdateCheckKey, new Date().toISOString());
+      }
+      if (res.updateAvailable && res.latestTag) {
+        const picked = await vscode.window.showInformationMessage(
+          `Update available: ${res.latestTag}`,
+          'Update...',
+        );
+        if (picked === 'Update...') {
+          const confirm = await vscode.window.showInformationMessage(
+            `Run this command in Terminal?\n${INSTALL_COMMAND}`,
+            { modal: true },
+            'Run Command',
+          );
+          if (confirm === 'Run Command') {
+            const term = vscode.window.createTerminal('Code-Y: Update');
+            term.show();
+            term.sendText(INSTALL_COMMAND);
+          }
+        }
+      }
+    })();
 
     // Show the black & Obsidian Green "Code-Y / By Rathee Clan" first page on startup & every new window
     let homeShownOnStartup = false;
