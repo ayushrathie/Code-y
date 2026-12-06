@@ -7,14 +7,19 @@
 #        codium --uninstall-extension code-y.code-y
 #        antigravity --uninstall-extension code-y.code-y
 #   2. Optional: remove local models downloaded via Ollama:
-#        ollama rm granite4.2:8b
+#        ollama rm qwen2.5-coder:7b
 set -euo pipefail
 
 REPO="ayushrathie/Code-y"
 BASE_URL="https://github.com/${REPO}/releases/latest/download"
 VSIX_URL="${BASE_URL}/code-y.vsix"
 SHA_URL="${BASE_URL}/code-y.vsix.sha256"
-MODEL="${CODEY_MODEL:-granite4.2:8b}"
+MODEL="${CODEY_MODEL:-qwen2.5-coder:7b}"
+
+if [[ -z "${MODEL}" || ! "${MODEL}" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+  echo "Error: Invalid CODEY_MODEL value."
+  exit 1
+fi
 
 echo "==> 1. Checking hardware requirements..."
 if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
@@ -35,12 +40,17 @@ cleanup() { rm -rf "${TMP_DIR}"; }
 trap cleanup EXIT
 
 echo "==> 2. Downloading code-y.vsix and SHA-256 checksum..."
-curl -fL --retry 3 -o "${TMP_DIR}/code-y.vsix" "${VSIX_URL}"
-curl -fL --retry 3 -o "${TMP_DIR}/code-y.vsix.sha256" "${SHA_URL}"
+curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "${TMP_DIR}/code-y.vsix" "${VSIX_URL}"
+curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "${TMP_DIR}/code-y.vsix.sha256" "${SHA_URL}"
 
-EXPECTED_SHA="$(awk '{print $1}' "${TMP_DIR}/code-y.vsix.sha256" | tr -d '[:space:]')"
-ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/code-y.vsix" | awk '{print $1}')"
-if [[ -z "${EXPECTED_SHA}" || "${EXPECTED_SHA}" != "${ACTUAL_SHA}" ]]; then
+EXPECTED_SHA="$(awk 'NR==1 {print $1}' "${TMP_DIR}/code-y.vsix.sha256" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+if [[ -z "${EXPECTED_SHA}" || ! "${EXPECTED_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "Error: Missing or invalid SHA-256 checksum file for code-y.vsix."
+  exit 1
+fi
+
+ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/code-y.vsix" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+if [[ -z "${ACTUAL_SHA}" || "${EXPECTED_SHA}" != "${ACTUAL_SHA}" ]]; then
   echo "Error: SHA-256 verification failed for code-y.vsix."
   echo "  Expected: ${EXPECTED_SHA}"
   echo "  Actual:   ${ACTUAL_SHA}"
@@ -48,42 +58,84 @@ if [[ -z "${EXPECTED_SHA}" || "${EXPECTED_SHA}" != "${ACTUAL_SHA}" ]]; then
 fi
 echo "Verified SHA-256: ${ACTUAL_SHA}"
 
+LOCAL_VSIX="${HOME}/Downloads/code-y.vsix"
+mkdir -p "${HOME}/Downloads"
+cp "${TMP_DIR}/code-y.vsix" "${LOCAL_VSIX}"
+
 echo "==> 3. Installing Code-Y extension..."
-find_editor_clis() {
-  local found=()
-  for name in code codium antigravity; do
-    if command -v "${name}" >/dev/null 2>&1; then
-      found+=("$(command -v "${name}")")
-    fi
-  done
-  for app_cli in \
-    "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" \
-    "/Applications/VSCodium.app/Contents/Resources/app/bin/codium" \
-    "/Applications/Code-Y.app/Contents/Resources/app/bin/codium" \
-    "/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity"; do
-    if [[ -x "${app_cli}" ]]; then
-      found+=("${app_cli}")
-    fi
-  done
-  printf '%s\n' "${found[@]}" | awk '!seen[$0]++'
+CLIS=()
+is_codey_app_path() {
+  local p="${1}"
+  case "${p}" in
+    *Code-Y.app*) return 0 ;;
+  esac
+  if [[ -L "${p}" ]]; then
+    local target=""
+    target="$(readlink "${p}" 2>/dev/null || true)"
+    case "${target}" in
+      *Code-Y.app*) return 0 ;;
+    esac
+  fi
+  return 1
 }
 
-CLIS=()
-while IFS= read -r line; do
-  [[ -n "${line}" ]] && CLIS+=("${line}")
-done < <(find_editor_clis)
+add_cli() {
+  local candidate="${1}"
+  if [[ -z "${candidate}" ]]; then
+    return 0
+  fi
+  if is_codey_app_path "${candidate}"; then
+    return 0
+  fi
+  local existing=""
+  if (( ${#CLIS[@]} > 0 )); then
+    for existing in "${CLIS[@]}"; do
+      if [[ "${existing}" == "${candidate}" ]]; then
+        return 0
+      fi
+    done
+  fi
+  CLIS+=("${candidate}")
+}
 
+for cmd_name in code codium antigravity; do
+  if command -v "${cmd_name}" >/dev/null 2>&1; then
+    add_cli "$(command -v "${cmd_name}")"
+  fi
+done
+
+for app_base in "/Applications" "${HOME}/Applications"; do
+  for app_name in "Visual Studio Code.app" "VSCodium.app" "Antigravity.app"; do
+    bin_dir="${app_base}/${app_name}/Contents/Resources/app/bin"
+    if [[ -d "${bin_dir}" ]]; then
+      for bin_file in "${bin_dir}"/*; do
+        if [[ -f "${bin_file}" && -x "${bin_file}" ]]; then
+          add_cli "${bin_file}"
+        fi
+      done
+    fi
+  done
+done
+
+SUCCESS_COUNT=0
 if (( ${#CLIS[@]} > 0 )); then
   for cli in "${CLIS[@]}"; do
+    if is_codey_app_path "${cli}"; then
+      continue
+    fi
     echo "Installing into ${cli}..."
-    "${cli}" --install-extension "${TMP_DIR}/code-y.vsix" --force
+    if "${cli}" --install-extension "${LOCAL_VSIX}" --force; then
+      SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+    else
+      echo "Warning: Failed to install Code-Y into ${cli}; continuing."
+    fi
   done
-else
-  mkdir -p "${HOME}/Downloads"
-  cp "${TMP_DIR}/code-y.vsix" "${HOME}/Downloads/code-y.vsix"
-  echo "No VS Code, VSCodium, or Antigravity CLI was found automatically."
-  echo "Saved extension to: ${HOME}/Downloads/code-y.vsix"
-  echo "Manual install: Open Extensions -> '...' menu -> Install from VSIX... -> select ~/Downloads/code-y.vsix"
+fi
+
+if (( SUCCESS_COUNT == 0 )); then
+  echo "No editor accepted automatic CLI installation (Code-Y.app already bundles Code-Y)."
+  echo "Saved extension to: ${LOCAL_VSIX}"
+  echo "Manual install: Open Extensions -> '...' menu -> Install from VSIX... -> select ${LOCAL_VSIX}"
 fi
 
 echo "==> 4. Ensuring Ollama is installed and running..."
@@ -92,29 +144,38 @@ if ! command -v ollama >/dev/null 2>&1; then
     echo "Installing Ollama via Homebrew..."
     brew install ollama
   else
-    echo "Homebrew was not found. Install Homebrew first (https://brew.sh) or download Ollama from https://ollama.com/download"
+    echo "Homebrew was not found. Download Ollama from https://ollama.com/download"
     echo "Then run: ollama serve & ollama pull ${MODEL}"
-    exit 1
+    exit 0
   fi
 fi
 
-if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+if ! curl -fsS "http://localhost:11434/api/tags" >/dev/null 2>&1; then
   echo "Starting Ollama server with Apple Silicon optimizations..."
   OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 \
     nohup ollama serve >/tmp/code-y-ollama.log 2>&1 &
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    if curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+  WAITED=0
+  OLLAMA_READY=0
+  while (( WAITED < 40 )); do
+    if curl -fsS "http://localhost:11434/api/tags" >/dev/null 2>&1; then
+      OLLAMA_READY=1
       break
     fi
+    WAITED=$((WAITED + 1))
     sleep 0.5
   done
+  if (( OLLAMA_READY == 0 )); then
+    echo "Warning: Ollama did not respond within 20 seconds; continuing."
+  fi
 fi
 
 echo "==> 5. Pulling default local model (${MODEL})..."
-ollama pull "${MODEL}"
+if ! ollama pull "${MODEL}"; then
+  echo "Warning: Failed to pull ${MODEL}; you can run 'ollama pull ${MODEL}' later."
+fi
 
 echo ""
 echo "Code-Y setup complete."
 echo "Next steps:"
-echo "  1. Open VS Code, VSCodium, or Antigravity and press Cmd+L to open the Code-Y chat panel."
+echo "  1. Open VS Code, VSCodium, or Antigravity (or Code-Y.app) and press Cmd+L to open the Code-Y chat panel."
 echo "  2. Optionally attach your own Cloud API key via Command Palette: 'Code-Y: Set API Key'."

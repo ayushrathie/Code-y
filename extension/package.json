@@ -222,7 +222,7 @@
         },
         "code-y.ollama.model": {
           "type": "string",
-          "default": "",
+          "default": "qwen2.5-coder:7b",
           "description": "Default local Ollama model name."
         },
         "code-y.ollama.keepAlive": {

@@ -24,7 +24,7 @@ curl -fsSL https://codey.ratheefamily.com/install.sh | bash
 3. Start Ollama before pulling models:
    ```bash
    OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 ollama serve >/tmp/code-y-ollama.log 2>&1 &
-   sleep 2 && ollama pull qwen2.5-coder:3b
+   sleep 2 && ollama pull qwen2.5-coder:7b
    ```
 
 ## Privacy & Security

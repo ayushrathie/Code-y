@@ -101,7 +101,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     private readonly terminalTracker?: TerminalFailureTracker,
   ) {
     const cfg = vscode.workspace.getConfiguration('code-y');
-    this.selectedModel = cfg.get<string>('ollama.model', '');
+    this.selectedModel = cfg.get<string>('ollama.model', 'qwen2.5-coder:7b');
     this.routeMode = cfg.get<RouteMode>('routing.mode', 'auto');
     this.permissionMode = cfg.get<PermissionMode>('permissions.mode', 'ask');
   }
@@ -1358,7 +1358,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             : '';
         const speedHint =
           params.route === 'local' && lastTps !== undefined && lastTps < 12
-            ? ' · pull qwen2.5-coder:3b or use Cloud for 5-40x speed'
+            ? ' · pull qwen2.5-coder:7b or use Cloud for 5-40x speed'
             : '';
         const statusText = `${activeModel} · ${tps} · ${totalCompletionTokens} tokens${memTag}${speedHint}`;
 
