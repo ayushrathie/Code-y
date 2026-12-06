@@ -476,7 +476,7 @@
           <ul>
             <li>Checks for Apple Silicon and 16 GB or more RAM</li>
             <li>Downloads <code>code-y.vsix</code> from GitHub Releases and verifies its SHA-256</li>
-            <li>Installs the extension into VS Code, VSCodium or Antigravity if found</li>
+            <li>Installs the extension into VS Code, VSCodium or Antigravity if found (skipping <code>Code-Y.app</code>, which already bundles it, and saving a copy to <code>~/Downloads/code-y.vsix</code>)</li>
             <li>Installs Ollama through Homebrew if missing and pulls one model</li>
           </ul>
           <p class="note">
@@ -512,7 +512,7 @@
             <h3>Uninstall</h3>
             <ul>
               <li>Remove the extension: <code>code --uninstall-extension code-y.code-y</code> (or use <code>codium</code> / <code>antigravity</code>)</li>
-              <li>Remove a downloaded model: <code>ollama rm &lt;model&gt;</code> (for example <code>ollama rm granite4.2:8b</code>)</li>
+              <li>Remove a downloaded model: <code>ollama rm &lt;model&gt;</code> (for example <code>ollama rm qwen2.5-coder:7b</code>)</li>
             </ul>
           </div>
         </div>
@@ -567,11 +567,11 @@
           </details>
           <details>
             <summary>How do I uninstall?</summary>
-            <p>Run <code>code --uninstall-extension code-y.code-y</code> (replace <code>code</code> with <code>codium</code> or <code>antigravity</code> if needed), then run <code>ollama rm granite4.2:8b</code> (or <code>ollama rm &lt;model&gt;</code> for whichever model you pulled).</p>
+            <p>Run <code>code --uninstall-extension code-y.code-y</code> (replace <code>code</code> with <code>codium</code> or <code>antigravity</code> if needed), then run <code>ollama rm qwen2.5-coder:7b</code> (or <code>ollama rm &lt;model&gt;</code> for whichever model you pulled).</p>
           </details>
           <details>
             <summary>Which models does it use?</summary>
-            <p>The installer pulls <code>granite4.2:8b</code> by default unless you set <code>CODEY_MODEL</code>, and Code-Y supports local Ollama models such as <code>qwen2.5-coder:3b</code>. For cloud tasks, it routes through OpenRouter, Groq, Cerebras, DeepSeek, or custom OpenAI-compatible endpoints using your own key.</p>
+            <p>The installer pulls <code>qwen2.5-coder:7b</code> by default unless you set <code>CODEY_MODEL</code>, and Code-Y also supports compact local Ollama models such as <code>qwen2.5-coder:3b</code>. For cloud tasks, it routes through OpenRouter, Groq, Cerebras, DeepSeek, or custom OpenAI-compatible endpoints using your own key.</p>
           </details>
           <details>
             <summary>Which Macs are supported?</summary>
