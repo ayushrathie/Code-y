@@ -553,9 +553,21 @@
             <li>Open Code-Y from <code>Applications</code>.</li>
             <li>Run <code>Set up local models</code> to configure Ollama and pull <code>qwen2.5-coder:7b</code>.</li>
           </ol>
-          <p id="unsignedNote" class="unsigned-note">
-            This build is not yet signed by Apple. If macOS blocks it, open System Settings &gt; Privacy &amp; Security and choose Open Anyway.
-          </p>
+          <div id="unsignedNote" class="unsigned-note">
+            <p style="margin-bottom: 8px;">
+              <strong>macOS Gatekeeper notice:</strong> Until this build is notarized with an Apple Developer ID, opening a browser-downloaded DMG shows <em>&ldquo;Apple could not verify Code-Y.app is free of malware.&rdquo;</em>
+              After dragging <code>Code-Y.app</code> to <code>Applications</code>, clear the browser quarantine once or install via Terminal:
+            </p>
+            <div class="cmd-box" style="margin-bottom: 8px;">
+              <pre><code id="unquarantineCmd">xattr -cr /Applications/Code-Y.app &amp;&amp; open -a Code-Y</code></pre>
+              <button class="btn-secondary" type="button" data-copy-target="unquarantineCmd" aria-label="Copy macOS quarantine clear command">Copy</button>
+            </div>
+            <div class="cmd-box" style="margin-bottom: 8px;">
+              <pre><code id="installAppCmd">curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app</code></pre>
+              <button class="btn-secondary" type="button" data-copy-target="installAppCmd" aria-label="Copy standalone app install command">Copy</button>
+            </div>
+            <p style="margin-bottom: 0;">Or open <strong>System Settings &gt; Privacy &amp; Security</strong> and click <strong>Open Anyway</strong>.</p>
+          </div>
         </div>
       </section>
 
@@ -572,7 +584,7 @@
           </div>
           <div class="card">
             <h3>Control</h3>
-            <p>Edits are undoable across <code>read-only</code>, <code>ask</code>, or <code>auto-edit</code> modes.</p>
+            <p>Switch between <code>Ask</code>, <code>Edit</code>, and <code>Agent (Beta)</code> modes with checkpoints, spend caps, and permission checks.</p>
           </div>
         </div>
       </section>
@@ -636,6 +648,10 @@
       <section aria-labelledby="faq-heading">
         <h2 id="faq-heading">FAQ</h2>
         <div class="faq-list">
+          <details>
+            <summary>Why does macOS say Apple could not verify Code-Y.app is free of malware?</summary>
+            <p>Browser downloads from open-source releases without paid Apple Developer notarization trigger macOS Gatekeeper quarantine. Verify the <code>Code-Y.dmg</code> SHA-256 above, then run <code>xattr -cr /Applications/Code-Y.app &amp;&amp; open -a Code-Y</code> (or install via <code>curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app</code>, or choose <strong>Open Anyway</strong> in <strong>System Settings &gt; Privacy &amp; Security</strong>).</p>
+          </details>
           <details>
             <summary>Does my code leave my Mac?</summary>
             <p>Not in Local mode. In Cloud mode, only the prompt and selected context go to the provider you configured with your own key.</p>

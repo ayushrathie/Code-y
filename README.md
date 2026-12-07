@@ -10,7 +10,9 @@ A code editor for Apple Silicon Macs (`16 GB RAM or more`, `macOS 12 or later`) 
 2. Open `Code-Y.dmg` and drag `Code-Y.app` into `/Applications`.
 3. Open **Code-Y** from `Applications` (press `Cmd+L` for the chat sidebar, or run **Code-Y: Set up local models** from the welcome screen or Command Palette to install/start Ollama via Homebrew and pull `qwen2.5-coder:7b` without a terminal).
 
-> **Note for unsigned builds:** If this release is not yet signed by Apple and macOS blocks launch, open **System Settings > Privacy & Security** and choose **Open Anyway**.
+> **macOS Gatekeeper notice (unsigned builds):** Browser downloads without paid Apple Developer notarization show *"Apple could not verify Code-Y.app is free of malware"*. Either:
+> - Install directly via Terminal (verifies SHA-256 and avoids browser quarantine): `curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app`
+> - Or after dragging `Code-Y.app` into `/Applications`, run: `xattr -cr /Applications/Code-Y.app && open -a Code-Y` (or use **System Settings > Privacy & Security > Open Anyway**).
 
 ## Requirements
 

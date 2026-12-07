@@ -144,7 +144,7 @@ jobs:
           if [[ "${SIGNING_STATE}" == "SIGNED_NOTARIZED" ]]; then
             SIGNING_NOTE="Signed with Apple Developer ID (Hardened Runtime), notarized, and stapled."
           else
-            SIGNING_NOTE="Unsigned ad-hoc build (not signed by Apple). On first launch, if macOS blocks Code-Y, open System Settings > Privacy & Security and select Open Anyway."
+            SIGNING_NOTE="Unsigned ad-hoc build (not signed by Apple). If macOS says Apple could not verify Code-Y.app is free of malware, drag Code-Y.app to Applications and run \`xattr -cr /Applications/Code-Y.app && open -a Code-Y\`, install via \`curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app\`, or choose System Settings > Privacy & Security > Open Anyway."
           fi
 
           {
