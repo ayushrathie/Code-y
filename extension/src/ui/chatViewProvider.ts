@@ -1449,6 +1449,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     if (params.route === 'cloud' && useOutputControl) {
       budgets.numPredict = plannerBudget.maxOutputTokens;
+    } else if (this.chatMode === 'agent') {
+      budgets.numPredict = Math.max(budgets.numPredict, cfg.get<number>('performance.numPredict', 1024));
     }
 
     const activeModel =
