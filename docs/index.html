@@ -524,8 +524,15 @@
       <section aria-labelledby="download-heading">
         <h2 id="download-heading">Download</h2>
         <div class="card">
+          <p class="meta-line" style="margin-bottom: 10px; color: var(--text);">
+            <strong>Recommended for macOS (no Apple Gatekeeper malware dialog):</strong> verifies SHA-256, installs <code>Code-Y.app</code> into Applications, clears browser quarantine, and sets up Ollama.
+          </p>
+          <div class="cmd-box">
+            <pre><code id="installAppCmd">curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app</code></pre>
+            <button class="btn-secondary" type="button" data-copy-target="installAppCmd" aria-label="Copy recommended Mac app install command">Copy</button>
+          </div>
           <div class="download-actions">
-            <a class="btn-primary" href="https://github.com/ayushrathie/Code-y/releases/latest/download/Code-Y.dmg" rel="noopener noreferrer">Download for Mac</a>
+            <a class="btn-primary" href="https://github.com/ayushrathie/Code-y/releases/latest/download/Code-Y.dmg" rel="noopener noreferrer">Download Code-Y.dmg</a>
             <a href="https://github.com/ayushrathie/Code-y/releases" target="_blank" rel="noopener noreferrer">All releases</a>
           </div>
           <p class="meta-line">Version 0.2.0 · 2026-12-07 · 249 MB · Apple Silicon Mac, 16 GB RAM or more, macOS 12 or later</p>
@@ -555,16 +562,11 @@
           </ol>
           <div id="unsignedNote" class="unsigned-note">
             <p style="margin-bottom: 8px;">
-              <strong>macOS Gatekeeper notice:</strong> Until this build is notarized with an Apple Developer ID, opening a browser-downloaded DMG shows <em>&ldquo;Apple could not verify Code-Y.app is free of malware.&rdquo;</em>
-              After dragging <code>Code-Y.app</code> to <code>Applications</code>, clear the browser quarantine once or install via Terminal:
+              <strong>If you downloaded <code>Code-Y.dmg</code> in a browser:</strong> macOS Gatekeeper shows <em>&ldquo;Apple could not verify Code-Y.app is free of malware&rdquo;</em> because this open-source build is not notarized with a paid Apple Developer account yet. After dragging <code>Code-Y.app</code> to <code>Applications</code>, clear quarantine once:
             </p>
             <div class="cmd-box" style="margin-bottom: 8px;">
               <pre><code id="unquarantineCmd">xattr -cr /Applications/Code-Y.app &amp;&amp; open -a Code-Y</code></pre>
               <button class="btn-secondary" type="button" data-copy-target="unquarantineCmd" aria-label="Copy macOS quarantine clear command">Copy</button>
-            </div>
-            <div class="cmd-box" style="margin-bottom: 8px;">
-              <pre><code id="installAppCmd">curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app</code></pre>
-              <button class="btn-secondary" type="button" data-copy-target="installAppCmd" aria-label="Copy standalone app install command">Copy</button>
             </div>
             <p style="margin-bottom: 0;">Or open <strong>System Settings &gt; Privacy &amp; Security</strong> and click <strong>Open Anyway</strong>.</p>
           </div>

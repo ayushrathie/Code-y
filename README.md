@@ -4,15 +4,19 @@
 
 A code editor for Apple Silicon Macs (`16 GB RAM or more`, `macOS 12 or later`) with local AI models through **Ollama** for small tasks and your own OpenAI-compatible API key for harder tasks.
 
-## Download for Mac (Primary)
+## Install for Mac (Primary — No Gatekeeper Quarantine)
 
-1. Download **`Code-Y.dmg`** from [GitHub Releases](https://github.com/ayushrathie/Code-y/releases/latest) (or via [codey.ratheefamily.com](https://codey.ratheefamily.com)).
-2. Open `Code-Y.dmg` and drag `Code-Y.app` into `/Applications`.
-3. Open **Code-Y** from `Applications` (press `Cmd+L` for the chat sidebar, or run **Code-Y: Set up local models** from the welcome screen or Command Palette to install/start Ollama via Homebrew and pull `qwen2.5-coder:7b` without a terminal).
+Recommended while unsigned by Apple (downloads `Code-Y.dmg`, verifies SHA-256, installs `Code-Y.app` into `/Applications` without browser quarantine, and sets up Ollama):
 
-> **macOS Gatekeeper notice (unsigned builds):** Browser downloads without paid Apple Developer notarization show *"Apple could not verify Code-Y.app is free of malware"*. Either:
-> - Install directly via Terminal (verifies SHA-256 and avoids browser quarantine): `curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app`
-> - Or after dragging `Code-Y.app` into `/Applications`, run: `xattr -cr /Applications/Code-Y.app && open -a Code-Y` (or use **System Settings > Privacy & Security > Open Anyway**).
+```bash
+curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app
+```
+
+Or download **`Code-Y.dmg`** directly from [GitHub Releases](https://github.com/ayushrathie/Code-y/releases/latest) (or [codey.ratheefamily.com](https://codey.ratheefamily.com)):
+
+1. Open `Code-Y.dmg` and drag `Code-Y.app` into `/Applications`.
+2. Because this open-source build is not notarized with a paid Apple Developer account yet, clear browser quarantine once: `xattr -cr /Applications/Code-Y.app && open -a Code-Y` (or open **System Settings > Privacy & Security > Open Anyway**).
+3. Press `Cmd+L` for the chat sidebar, or run **Code-Y: Set up local models** from the welcome screen or Command Palette to install/start Ollama and pull `qwen2.5-coder:7b`.
 
 ## Requirements
 
