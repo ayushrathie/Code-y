@@ -1,11 +1,11 @@
 {
   "name": "code-y",
   "displayName": "Code-Y",
-  "description": "Offline-first AI coding assistant with local Ollama models and bring-your-own-key cloud routing.",
-  "version": "0.1.0",
+  "description": "Local-first AI coding assistant for Apple Silicon Macs using Ollama for local tasks and your own API key for harder tasks.",
+  "version": "0.2.0",
   "publisher": "code-y",
   "author": {
-    "name": "Code-Y Contributors"
+    "name": "Rathee Clan"
   },
   "license": "MIT",
   "homepage": "https://codey.ratheefamily.com",
@@ -16,6 +16,14 @@
   "bugs": {
     "url": "https://github.com/ayushrathie/Code-y/issues"
   },
+  "keywords": [
+    "ai",
+    "ollama",
+    "local-llm",
+    "apple-silicon",
+    "coding-assistant",
+    "byok"
+  ],
   "icon": "media/code-y-logo.png",
   "engines": {
     "vscode": "^1.85.0"
@@ -27,7 +35,8 @@
   "main": "./dist/extension.js",
   "capabilities": {
     "untrustedWorkspaces": {
-      "supported": true
+      "supported": "limited",
+      "description": "Read-only chat without workspace notes works in untrusted workspaces; agent write/command tools, auto-edit, rename edits, file creation, git actions, and workspace settings overrides are disabled until trusted."
     }
   },
   "activationEvents": [
@@ -40,6 +49,8 @@
     "onCommand:code-y.refreshModels",
     "onCommand:code-y.setApiKey",
     "onCommand:code-y.clearApiKey",
+    "onCommand:code-y.clearLocalData",
+    "onCommand:code-y.clearCheckpoints",
     "onCommand:code-y.proposeCommit",
     "onCommand:code-y.debugCommand",
     "onCommand:code-y.showJournal",
@@ -129,6 +140,10 @@
         "title": "Code-Y: Show Permission Log"
       },
       {
+        "command": "code-y.showSavings",
+        "title": "Code-Y: Show Savings"
+      },
+      {
         "command": "code-y.openProjectNotes",
         "title": "Code-Y: Open Project Notes"
       },
@@ -159,7 +174,7 @@
       },
       {
         "command": "code-y.applyTheme",
-        "title": "Code-Y: Apply Black & Neon Green Theme"
+        "title": "Code-Y: Apply Obsidian Green Theme"
       },
       {
         "command": "code-y.showHome",
@@ -167,7 +182,7 @@
       },
       {
         "command": "code-y.setupLocalModels",
-        "title": "Code-Y: Setup Models for This Device"
+        "title": "Code-Y: Set up local models"
       },
       {
         "command": "code-y.sendFeedback",
@@ -176,6 +191,14 @@
       {
         "command": "code-y.checkUpdates",
         "title": "Code-Y: Check for Updates"
+      },
+      {
+        "command": "code-y.clearLocalData",
+        "title": "Code-Y: Clear Local History, Journal & Logs"
+      },
+      {
+        "command": "code-y.clearCheckpoints",
+        "title": "Code-Y: Clear Agent Checkpoints"
       }
     ],
     "menus": {
@@ -218,7 +241,8 @@
         "code-y.ollama.baseUrl": {
           "type": "string",
           "default": "http://localhost:11434",
-          "description": "Base URL for the local Ollama server."
+          "scope": "application",
+          "description": "Base URL for the local Ollama server (localhost/loopback only)."
         },
         "code-y.ollama.model": {
           "type": "string",
@@ -252,7 +276,7 @@
         "code-y.models.fast": {
           "type": "string",
           "default": "",
-          "description": "Optional fast local model (small/MoE) for comments, renames, commit messages, and journal summaries."
+          "description": "Optional lightweight local model (small/MoE) for comments, renames, commit messages, and journal summaries."
         },
         "code-y.models.quality": {
           "type": "string",
@@ -272,6 +296,7 @@
             "cloud"
           ],
           "default": "auto",
+          "scope": "application",
           "description": "Default routing mode between local Ollama and cloud models."
         },
         "code-y.cloud.preset": {
@@ -285,16 +310,19 @@
             "zai"
           ],
           "default": "openrouter",
+          "scope": "application",
           "description": "Cloud endpoint preset for OpenAI-compatible APIs."
         },
         "code-y.cloud.baseUrl": {
           "type": "string",
           "default": "",
-          "description": "Custom OpenAI-compatible base URL (leave blank to use the selected preset URL)."
+          "scope": "application",
+          "description": "Custom OpenAI-compatible HTTPS base URL (application-scoped; leave blank to use the selected preset URL)."
         },
         "code-y.cloud.model": {
           "type": "string",
           "default": "",
+          "scope": "application",
           "description": "Cloud model name (leave blank to use the selected preset default)."
         },
         "code-y.privacy.level": {
@@ -305,28 +333,182 @@
             "allow-cloud"
           ],
           "default": "ask-before-cloud",
+          "scope": "application",
           "description": "Controls whether requests may be sent to your configured cloud endpoint."
         },
         "code-y.privacy.sendJournalToCloud": {
           "type": "boolean",
           "default": false,
+          "scope": "application",
           "description": "Include local task journal summaries in cloud prompts (OFF by default)."
+        },
+        "code-y.privacy.redactOutboundSecrets": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Redact detected API keys, tokens, and private keys before sending cloud prompts (requires explicit confirmation to turn off)."
+        },
+        "code-y.tokenSaver.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Enable Code-Y Token Saver pipeline on cloud requests (local-only mode and privacy rules unchanged)."
+        },
+        "code-y.tokenSaver.contextPlanner": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Enable request-class token budgets, symbol-aware cursor windows, and symbol/filename workspace retrieval for cloud requests."
+        },
+        "code-y.tokenSaver.outputControl": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Enforce edit-block-only output, per-task max_tokens caps, and single truncation continuation on cloud requests."
+        },
+        "code-y.tokenSaver.promptCacheParams": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Send documented provider-specific prompt cache parameters (with automatic 400 fallback for the session)."
+        },
+        "code-y.tokenSaver.toolOutputTruncation": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Truncate large terminal logs and tool outputs while keeping head, tail, errors, failing test names, and workspace stack frames (Stage b)."
+        },
+        "code-y.tokenSaver.historyCompaction": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Compact older chat turns at epoch boundaries in the background with pinned facts and RAM/cloud-only guards (Stage b)."
+        },
+        "code-y.tokenSaver.harnessSpendCapUsd": {
+          "type": "number",
+          "default": 0.5,
+          "minimum": 0,
+          "maximum": 25,
+          "scope": "application",
+          "description": "Maximum USD spend cap before aborting a real-cloud replay harness run."
         },
         "code-y.permissions.mode": {
           "type": "string",
-          "enum": ["read-only", "ask", "auto-edit"],
+          "enum": [
+            "read-only",
+            "ask",
+            "auto-edit"
+          ],
           "default": "ask",
+          "scope": "application",
           "description": "Agent tool permission mode: read-only, ask (default), or auto-edit."
+        },
+        "code-y.chat.mode": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "edit",
+            "agent"
+          ],
+          "default": "edit",
+          "scope": "application",
+          "description": "Default chat interaction mode: ask (read-only Q&A), edit (default single-turn edits), or agent (Beta multi-step autonomous loop)."
+        },
+        "code-y.agent.maxSteps": {
+          "type": "integer",
+          "default": 12,
+          "minimum": 1,
+          "maximum": 30,
+          "scope": "application",
+          "description": "Maximum tool/model steps per Agent (Beta) run."
+        },
+        "code-y.agent.maxTokensPerRun": {
+          "type": "integer",
+          "default": 50000,
+          "minimum": 1000,
+          "maximum": 500000,
+          "scope": "application",
+          "description": "Hard token cap (prompt + completion) per Agent (Beta) run."
+        },
+        "code-y.agent.maxMinutesPerRun": {
+          "type": "integer",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 30,
+          "scope": "application",
+          "description": "Hard wall-clock time cap in minutes per Agent (Beta) run."
+        },
+        "code-y.agent.maxCostUsdPerRun": {
+          "type": "number",
+          "default": 0.25,
+          "minimum": 0.01,
+          "maximum": 10,
+          "scope": "application",
+          "description": "Estimated USD cost cap per cloud Agent (Beta) run."
         },
         "code-y.feedbackUrl": {
           "type": "string",
           "default": "",
+          "scope": "application",
           "description": "Optional public feedback or issue-tracker URL opened by Code-Y: Send Feedback."
         },
         "code-y.updates.check": {
           "type": "boolean",
           "default": false,
+          "scope": "application",
           "description": "Opt-in daily check for new Code-Y GitHub Releases (off by default; sends no identifiers)."
+        },
+        "code-y.llamaServer.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Experimental: use local llama-server with GBNF edit grammar instead of Ollama structured edits (off by default)."
+        },
+        "code-y.llamaServer.speculativeDecoding": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Opt-in experimental speculative decoding for llama-server (requires a tokenizer-compatible draft GGUF model)."
+        },
+        "code-y.llamaServer.binaryPath": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Optional path to local llama-server executable (user/application scoped only; disabled in untrusted workspaces)."
+        },
+        "code-y.llamaServer.modelPath": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Optional GGUF model path for experimental llama-server benchmarking (defaults to read-only Ollama GGUF blob when empty)."
+        },
+        "code-y.llamaServer.draftModelPath": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Optional draft GGUF model path for experimental speculative decoding (user/application scoped only)."
+        },
+        "code-y.llamaServer.draftMax": {
+          "type": "integer",
+          "default": 4,
+          "minimum": 1,
+          "maximum": 16,
+          "scope": "application",
+          "description": "Maximum tokens drafted per step when experimental speculative decoding is enabled."
+        },
+        "code-y.llamaServer.cacheReuse": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 4096,
+          "scope": "application",
+          "description": "Minimum KV-shift chunk size for llama-server prompt cache reuse (0 disables shifting)."
+        },
+        "code-y.llamaServer.useGrammar": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Apply GBNF edit grammar on edit-intent requests when using llama-server."
         }
       }
     }
@@ -345,5 +527,8 @@
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.24.0",
     "typescript": "^5.7.0"
+  },
+  "dependencies": {
+    "gpt-tokenizer": "^4.1.2"
   }
 }

@@ -1,8 +1,9 @@
 import * as path from 'path';
+import { checkWorkspacePathSafety } from '../tools/permissions';
 
 /**
- * Resolves a proposed relative path safely inside the workspace root.
- * Rejects absolute paths and directory traversal ("..").
+ * Resolves a proposed relative path safely inside the workspace root,
+ * rejecting absolute paths, traversal (".."), `~`, symlinks outside root, and sensitive paths.
  */
 export function resolveSafeWorkspacePath(
   workspaceRoot: string,
@@ -12,12 +13,9 @@ export function resolveSafeWorkspacePath(
   if (!trimmed || path.isAbsolute(trimmed)) {
     return null;
   }
-  const resolved = path.resolve(workspaceRoot, trimmed);
-  const rootWithSep = workspaceRoot.endsWith(path.sep)
-    ? workspaceRoot
-    : workspaceRoot + path.sep;
-  if (resolved !== workspaceRoot && !resolved.startsWith(rootWithSep)) {
+  const safety = checkWorkspacePathSafety(workspaceRoot, trimmed);
+  if (!safety.safe || safety.sensitive || !safety.resolvedPath) {
     return null;
   }
-  return resolved;
+  return safety.resolvedPath;
 }

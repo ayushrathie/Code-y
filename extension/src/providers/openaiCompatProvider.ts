@@ -1,5 +1,13 @@
-import { buildChatCompletionsUrl, buildModelsUrl, CLOUD_PRESETS, CloudPresetId } from './cloudPresets';
+import {
+  buildChatCompletionsUrl,
+  buildModelsUrl,
+  CLOUD_PRESETS,
+  CloudPresetId,
+  resolveProviderCacheParam,
+  validateCloudBaseUrl,
+} from './cloudPresets';
 import { ChatMessage, ComputeProvider, ModelInfo, StreamEvent, StreamOptions, ToolCall } from './types';
+import { stripSecrets } from '../storage/sanitizer';
 import { normalizeNativeToolCall } from '../tools/toolProtocol';
 
 export interface CloudProviderConfig {
@@ -30,6 +38,10 @@ interface OpenAISSEChunk {
   usage?: {
     prompt_tokens?: number;
     completion_tokens?: number;
+    prompt_cache_hit_tokens?: number;
+    prompt_tokens_details?: {
+      cached_tokens?: number;
+    };
   };
   error?: {
     message?: string;
@@ -42,18 +54,40 @@ function isAbortError(err: unknown): boolean {
 
 export class OpenAICompatProvider implements ComputeProvider {
   public readonly id = 'openai-compat';
+  private readonly unsupportedCacheParams = new Set<string>();
+  private readonly unsupportedStreamOptions = new Set<string>();
 
   constructor(
     private readonly getConfig: () => CloudProviderConfig,
     private readonly getApiKey: () => Promise<string | undefined>,
+    private readonly options?: {
+      allowLoopbackHttp?: boolean;
+      ensureHostApproved?: (host: string, baseUrl: string) => Promise<boolean>;
+    },
   ) {}
+
+  isCacheParamDisabledForSession(preset: CloudPresetId, baseUrl: string, model: string): boolean {
+    return this.unsupportedCacheParams.has(`${preset}|${baseUrl}|${model}`);
+  }
 
   async listModels(signal?: AbortSignal): Promise<ModelInfo[]> {
     const cfg = this.getConfig();
     const fallbackModel = cfg.model || CLOUD_PRESETS[cfg.preset]?.defaultModel || 'gpt-4o-mini';
+    const urlCheck = validateCloudBaseUrl(cfg.baseUrl, {
+      allowLoopbackHttp: this.options?.allowLoopbackHttp,
+    });
+    if (!urlCheck.valid) {
+      return [{ id: fallbackModel, name: fallbackModel, providerId: this.id }];
+    }
     const apiKey = await this.getApiKey();
     if (!apiKey) {
       return [{ id: fallbackModel, name: fallbackModel, providerId: this.id }];
+    }
+    if (this.options?.ensureHostApproved) {
+      const hostOk = await this.options.ensureHostApproved(urlCheck.host, urlCheck.url);
+      if (!hostOk) {
+        return [{ id: fallbackModel, name: fallbackModel, providerId: this.id }];
+      }
     }
 
     const timeoutController = new AbortController();
@@ -99,6 +133,18 @@ export class OpenAICompatProvider implements ComputeProvider {
 
   async *stream(messages: ChatMessage[], opts: StreamOptions): AsyncIterable<StreamEvent> {
     const cfg = this.getConfig();
+    const urlCheck = validateCloudBaseUrl(cfg.baseUrl, {
+      allowLoopbackHttp: this.options?.allowLoopbackHttp,
+    });
+    if (!urlCheck.valid) {
+      yield {
+        type: 'error',
+        code: 'API_ERROR',
+        message: urlCheck.reason,
+      };
+      return;
+    }
+
     const apiKey = await this.getApiKey();
     if (!apiKey) {
       yield {
@@ -109,14 +155,35 @@ export class OpenAICompatProvider implements ComputeProvider {
       return;
     }
 
+    if (this.options?.ensureHostApproved) {
+      const hostOk = await this.options.ensureHostApproved(urlCheck.host, urlCheck.url);
+      if (!hostOk) {
+        yield {
+          type: 'error',
+          code: 'AUTH',
+          message: `Cancelled sending cloud API key to unapproved host "${urlCheck.host}".`,
+        };
+        return;
+      }
+    }
+
     const model = opts.model || cfg.model || CLOUD_PRESETS[cfg.preset]?.defaultModel;
-    const url = buildChatCompletionsUrl(cfg.baseUrl);
+    const url = buildChatCompletionsUrl(urlCheck.url);
     const startedAt = Date.now();
 
     yield { type: 'loading', model };
 
-    let response: Response;
-    try {
+    const cacheMode = opts.cacheKey
+      ? resolveProviderCacheParam(cfg.preset, cfg.baseUrl)
+      : 'implicit_only';
+    const sessionCacheSig = `${cfg.preset}|${cfg.baseUrl}|${model}`;
+    const cacheParamField =
+      cacheMode !== 'implicit_only' && !this.unsupportedCacheParams.has(sessionCacheSig)
+        ? cacheMode
+        : undefined;
+    const sendStreamOptions = !this.unsupportedStreamOptions.has(sessionCacheSig);
+
+    const buildPayload = (includeCacheParam: boolean, includeStreamOpts: boolean): Record<string, unknown> => {
       const payload: Record<string, unknown> = {
         model,
         messages,
@@ -124,18 +191,49 @@ export class OpenAICompatProvider implements ComputeProvider {
         max_tokens: opts.numPredict ?? cfg.maxTokens ?? 1024,
         temperature: opts.temperature ?? 0.2,
       };
+      if (includeStreamOpts) {
+        payload.stream_options = { include_usage: true };
+      }
       if (opts.tools && opts.tools.length > 0) {
         payload.tools = opts.tools;
       }
-      response = await fetch(url, {
+      if (includeCacheParam && cacheParamField && opts.cacheKey) {
+        payload[cacheParamField] = opts.cacheKey;
+      }
+      return payload;
+    };
+
+    const sendRequest = (includeCacheParam: boolean, includeStreamOpts: boolean): Promise<Response> =>
+      fetch(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${apiKey}`,
         },
         signal: opts.signal,
-        body: JSON.stringify(payload),
+        body: JSON.stringify(buildPayload(includeCacheParam, includeStreamOpts)),
       });
+
+    let response: Response;
+    try {
+      let useCache = Boolean(cacheParamField);
+      let useStreamOpts = sendStreamOptions;
+      response = await sendRequest(useCache, useStreamOpts);
+      if (response.status === 400 && (useCache || useStreamOpts)) {
+        const errBody = await response.text().catch(() => '');
+        if (/stream_options|include_usage/i.test(errBody)) {
+          this.unsupportedStreamOptions.add(sessionCacheSig);
+          useStreamOpts = false;
+        }
+        if (useCache && (/prompt_cache_key|session_id|unknown|unsupported|extra|unrecognized|invalid/i.test(errBody) || !/stream_options/i.test(errBody))) {
+          this.unsupportedCacheParams.add(sessionCacheSig);
+          useCache = false;
+        }
+        if (!useCache && !useStreamOpts && errBody.length > 0) {
+          this.unsupportedStreamOptions.add(sessionCacheSig);
+        }
+        response = await sendRequest(useCache, useStreamOpts);
+      }
     } catch (err) {
       if (isAbortError(err)) {
         yield { type: 'error', code: 'ABORTED', message: 'Generation stopped.' };
@@ -172,7 +270,7 @@ export class OpenAICompatProvider implements ComputeProvider {
       yield {
         type: 'error',
         code: 'API_ERROR',
-        message: `Cloud API error (${response.status}): ${bodyText.slice(0, 300) || response.statusText}`,
+        message: `Cloud API error (${response.status}): ${stripSecrets(bodyText.slice(0, 300)) || response.statusText}`,
       };
       return;
     }
@@ -187,6 +285,8 @@ export class OpenAICompatProvider implements ComputeProvider {
     let buffer = '';
     let promptTokens: number | undefined;
     let completionTokens: number | undefined;
+    let cachedTokens: number | undefined;
+    let doneReason: string | undefined;
     let totalChars = 0;
     let ttftMs: number | undefined;
     const partialToolCalls = new Map<number, { id?: string; name: string; arguments: string }>();
@@ -235,8 +335,10 @@ export class OpenAICompatProvider implements ComputeProvider {
               latencyMs > 0 ? Number(((estCompletion / latencyMs) * 1000).toFixed(1)) : undefined;
             yield {
               type: 'done',
+              doneReason,
               promptTokens,
               completionTokens: estCompletion,
+              cachedTokens,
               tokensPerSec,
               ttftMs,
               latencyMs,
@@ -252,13 +354,24 @@ export class OpenAICompatProvider implements ComputeProvider {
           }
 
           if (parsed.error?.message) {
-            yield { type: 'error', code: 'API_ERROR', message: parsed.error.message };
+            yield { type: 'error', code: 'API_ERROR', message: stripSecrets(parsed.error.message) };
             return;
           }
 
           if (parsed.usage) {
             promptTokens = parsed.usage.prompt_tokens ?? promptTokens;
             completionTokens = parsed.usage.completion_tokens ?? completionTokens;
+            const hit =
+              parsed.usage.prompt_tokens_details?.cached_tokens ??
+              parsed.usage.prompt_cache_hit_tokens;
+            if (typeof hit === 'number') {
+              cachedTokens = hit;
+            }
+          }
+
+          const finishReason = parsed.choices?.[0]?.finish_reason;
+          if (finishReason) {
+            doneReason = finishReason;
           }
 
           const deltaObj = parsed.choices?.[0]?.delta;
@@ -303,8 +416,10 @@ export class OpenAICompatProvider implements ComputeProvider {
         latencyMs > 0 ? Number(((estCompletion / latencyMs) * 1000).toFixed(1)) : undefined;
       yield {
         type: 'done',
+        doneReason,
         promptTokens,
         completionTokens: estCompletion,
+        cachedTokens,
         tokensPerSec,
         ttftMs,
         latencyMs,
@@ -316,7 +431,7 @@ export class OpenAICompatProvider implements ComputeProvider {
         yield {
           type: 'error',
           code: 'API_ERROR',
-          message: err instanceof Error ? err.message : 'Cloud streaming failed.',
+          message: stripSecrets(err instanceof Error ? err.message : 'Cloud streaming failed.'),
         };
       }
     } finally {

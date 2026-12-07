@@ -1,5 +1,7 @@
+import * as crypto from 'node:crypto';
 import * as vscode from 'vscode';
 import { buildDeviceModelPlan, detectDeviceHardware } from '../actions/hardwareProfile';
+import { APP_BYLINE, APP_NAME, DEFAULT_LOCAL_MODEL } from '../brand';
 
 export class HomeViewProvider {
   private panel?: vscode.WebviewPanel;
@@ -47,7 +49,7 @@ export class HomeViewProvider {
   private getHtml(): string {
     const plan = buildDeviceModelPlan(detectDeviceHardware());
     const tierInfo = `${plan.tierLabel} · ${plan.spec.totalRamGb} GB RAM · ${plan.spec.freeDiskGb} GB free`;
-    const nonce = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+    const nonce = crypto.randomBytes(16).toString('hex');
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -188,16 +190,16 @@ export class HomeViewProvider {
         <path d="M18 18.8V28" stroke="#B4FF70" stroke-width="3.4" stroke-linecap="round"/>
       </svg>
     </div>
-    <h1 class="title">Code-Y</h1>
-    <p class="byline">By Rathee Clan</p>
+    <h1 class="title">${APP_NAME}</h1>
+    <p class="byline">${APP_BYLINE}</p>
     <div class="actions">
       <button id="openFolderBtn" class="primary" type="button">Open Folder</button>
       <button id="newFolderBtn" type="button">New Folder</button>
       <button id="focusChatBtn" type="button">Ask Code-Y</button>
-      <button id="setupModelsBtn" type="button">Setup Local Models</button>
+      <button id="setupModelsBtn" type="button">Set up local models</button>
     </div>
     <div class="hints">
-      <span>${tierInfo}</span><br><br>
+      <span>${tierInfo} · Default model: ${DEFAULT_LOCAL_MODEL}</span><br><br>
       <span>Cmd+L</span> Toggle Chat · <span>Cmd+K</span> Inline Edit · <span>Ctrl/Cmd+V</span> Paste Prompt
     </div>
   </main>

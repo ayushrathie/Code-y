@@ -8,6 +8,11 @@ export async function confirmAndCreateFile(
   relativePath: string,
   content: string,
 ): Promise<boolean> {
+  if (!vscode.workspace.isTrusted) {
+    void vscode.window.showWarningMessage('File creation is disabled in untrusted workspaces.');
+    return false;
+  }
+
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (!folder) {
     void vscode.window.showWarningMessage('Open a workspace folder before creating a file.');
@@ -16,7 +21,7 @@ export async function confirmAndCreateFile(
 
   const targetFsPath = resolveSafeWorkspacePath(folder.uri.fsPath, relativePath);
   if (!targetFsPath) {
-    void vscode.window.showErrorMessage(`Refusing unsafe file path: ${relativePath}`);
+    void vscode.window.showErrorMessage(`Refusing unsafe or protected file path: ${relativePath}`);
     return false;
   }
 

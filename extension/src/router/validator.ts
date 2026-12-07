@@ -1,3 +1,4 @@
+import { parseStructuredJsonEditResponse } from '../edits/editGrammar';
 import { applySearchReplaceBlocks } from '../edits/matcher';
 import { parseModelResponse, ParsedResponse } from '../edits/parser';
 
@@ -47,8 +48,9 @@ export function validateLocalReply(params: {
   taskKind: TaskKind;
   documentText?: string;
   cursorLine?: number;
+  structuredJson?: boolean;
 }): ReplyValidationResult {
-  const { replyText, taskKind, documentText, cursorLine } = params;
+  const { replyText, taskKind, documentText, cursorLine, structuredJson } = params;
   const parsed = parseModelResponse(replyText);
 
   if (!replyText.trim()) {
@@ -61,6 +63,28 @@ export function validateLocalReply(params: {
   }
 
   if (taskKind === 'explain' || taskKind === 'commit') {
+    return { valid: true, parsed };
+  }
+
+  if (structuredJson || (parsed.editBlocks.length === 0 && parsed.codeBlocks.length === 0 && replyText.trim().startsWith('{'))) {
+    const jsonParsed = parseStructuredJsonEditResponse(replyText);
+    if (!jsonParsed.parseError) {
+      if (jsonParsed.editBlocks.length > 0) {
+        parsed.editBlocks = jsonParsed.editBlocks;
+      } else if (jsonParsed.noChangeReason) {
+        return { valid: true, parsed };
+      }
+    } else if (structuredJson) {
+      return {
+        valid: false,
+        reason: 'no_parseable_edit',
+        detail: `Invalid structured JSON edit reply: ${jsonParsed.parseError}`,
+        parsed,
+      };
+    }
+  }
+
+  if (/^NO_CHANGE:\s*.+$/im.test(replyText.trim())) {
     return { valid: true, parsed };
   }
 

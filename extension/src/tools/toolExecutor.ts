@@ -1,23 +1,25 @@
-import { exec } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { promisify } from 'node:util';
 import * as vscode from 'vscode';
+import { AgentCheckpointManager } from '../agent/checkpoint';
 import { matchSearchBlock } from '../edits/matcher';
 import { applyWithLiveVisualization, revealFileReadInEditor } from '../edits/liveEditorWriter';
+import { revertIfNewDiagnostics, readUriErrorMessages } from '../edits/diagnosticsGuard';
+import { truncateToolOutput } from '../tools/outputTruncator';
 import { ToolCall } from '../providers/types';
-import { stripSecrets } from '../storage/sanitizer';
+import { stripSecrets, restoreRedactedInEditBlock } from '../storage/sanitizer';
 import { PermissionLogViewProvider } from '../ui/permissionLogView';
 import { AuditDecision, PermissionAuditLog } from './auditLog';
 import {
+  buildSanitizedChildEnv,
   checkWorkspacePathSafety,
   evaluateToolPermission,
   isSensitiveRelativePath,
+  parseCommandArgs,
   PermissionMode,
   ToolKind,
 } from './permissions';
-
-const execAsync = promisify(exec);
 
 const MAX_READ_LINES = 150;
 const MAX_READ_CHARS = 8_000;
@@ -38,6 +40,9 @@ export interface ToolExecutionResult {
   ok: boolean;
   output: string;
   touchedFile?: string;
+  mutated?: boolean;
+  externalWarnings?: string[];
+  revertedForDiagnostics?: boolean;
   decision: AuditDecision;
 }
 
@@ -62,6 +67,10 @@ export class ToolExecutor {
     private readonly requestApproval: (req: ApprovalPromptRequest) => Promise<ApprovalDecision>,
     private readonly onActivity?: (event: ActivityEvent) => void,
     private readonly signal?: AbortSignal,
+    private readonly secretTable?: Map<string, string>,
+    private readonly isTrusted: () => boolean = () => vscode.workspace.isTrusted,
+    private readonly protectedRoots: string[] = [],
+    private readonly checkpoint?: AgentCheckpointManager,
   ) {}
 
   async execute(call: ToolCall): Promise<ToolExecutionResult> {
@@ -75,7 +84,8 @@ export class ToolExecutor {
     }
 
     const workspaceRoot = folder.uri.fsPath;
-    const mode = this.getPermissionMode();
+    const trusted = this.isTrusted();
+    const mode: PermissionMode = trusted ? this.getPermissionMode() : 'read-only';
     const tool = call.name as ToolKind;
     const args = call.arguments ?? {};
 
@@ -88,7 +98,9 @@ export class ToolExecutor {
       workspaceRoot,
       targetPath,
       command,
-      alwaysAllowEditsForWorkspace: this.getAlwaysAllowWorkspace(),
+      isTrusted: trusted,
+      protectedRoots: this.protectedRoots,
+      alwaysAllowEditsForWorkspace: trusted ? this.getAlwaysAllowWorkspace() : false,
       approvedSensitivePaths: this.approvedSensitivePaths,
     });
 
@@ -109,12 +121,12 @@ export class ToolExecutor {
 
       const summary =
         tool === 'run_command'
-          ? 'Run shell command in workspace'
+          ? 'Run command in workspace (no shell)'
           : `${tool} on ${perm.exactTarget}`;
 
       const detail =
         tool === 'run_command'
-          ? command
+          ? perm.exactTarget
           : tool === 'edit_file'
             ? `SEARCH:\n${String(args.search ?? '').slice(0, 400)}\nREPLACE:\n${String(args.replace ?? '').slice(0, 400)}`
             : tool === 'create_file'
@@ -174,10 +186,17 @@ export class ToolExecutor {
       status: 'running',
     });
 
-    let result: { ok: boolean; output: string; touchedFile?: string };
+    let result: {
+      ok: boolean;
+      output: string;
+      touchedFile?: string;
+      mutated?: boolean;
+      externalWarnings?: string[];
+      revertedForDiagnostics?: boolean;
+    };
     switch (tool) {
       case 'read_file':
-        result = await this.execReadFile(workspaceRoot, perm.pathInfo?.resolvedPath, args);
+        result = await this.execReadFile(workspaceRoot, perm.exactTarget, args);
         break;
       case 'list_files':
         result = await this.execListFiles(workspaceRoot, typeof args.glob === 'string' ? args.glob : undefined);
@@ -186,13 +205,13 @@ export class ToolExecutor {
         result = await this.execSearchText(workspaceRoot, String(args.query ?? ''));
         break;
       case 'edit_file':
-        result = await this.execEditFile(perm.pathInfo?.resolvedPath, perm.exactTarget, args);
+        result = await this.execEditFile(workspaceRoot, perm.exactTarget, perm.pathInfo?.sensitive ?? false, args);
         break;
       case 'create_file':
-        result = await this.execCreateFile(perm.pathInfo?.resolvedPath, perm.exactTarget, args);
+        result = await this.execCreateFile(workspaceRoot, perm.exactTarget, perm.pathInfo?.sensitive ?? false, args);
         break;
       case 'create_folder':
-        result = await this.execCreateFolder(perm.pathInfo?.resolvedPath, perm.exactTarget);
+        result = await this.execCreateFolder(workspaceRoot, perm.exactTarget, perm.pathInfo?.sensitive ?? false);
         break;
       case 'run_command':
         result = await this.execRunCommand(workspaceRoot, command ?? '');
@@ -244,15 +263,38 @@ export class ToolExecutor {
     await this.permissionLogView.refreshIfOpen();
   }
 
+  private revalidateTargetPath(
+    workspaceRoot: string,
+    relPath: string,
+    allowApprovedSensitive = false,
+  ): { ok: true; resolvedPath: string } | { ok: false; error: string } {
+    const fresh = checkWorkspacePathSafety(workspaceRoot, relPath, {
+      protectedRoots: this.protectedRoots,
+    });
+    if (!fresh.safe || !fresh.resolvedPath) {
+      return { ok: false, error: fresh.reason ?? 'Path failed post-approval safety verification.' };
+    }
+    if (fresh.sensitive && !(allowApprovedSensitive && this.approvedSensitivePaths.has(fresh.relativePath ?? relPath))) {
+      return { ok: false, error: fresh.reason ?? `Sensitive path "${relPath}" requires explicit approval.` };
+    }
+    return { ok: true, resolvedPath: fresh.resolvedPath };
+  }
+
   private async execReadFile(
-    _workspaceRoot: string,
-    resolvedPath: string | undefined,
+    workspaceRoot: string,
+    relPath: string,
     args: Record<string, unknown>,
   ): Promise<{ ok: boolean; output: string }> {
-    if (!resolvedPath) {
-      return { ok: false, output: 'Missing resolved file path.' };
+    const verified = this.revalidateTargetPath(workspaceRoot, relPath, true);
+    if (!verified.ok) {
+      return { ok: false, output: verified.error };
     }
+    const resolvedPath = verified.resolvedPath;
     try {
+      const lstat = await fs.lstat(resolvedPath);
+      if (lstat.isSymbolicLink()) {
+        return { ok: false, output: 'Refused symlink target during file read.' };
+      }
       const raw = await fs.readFile(resolvedPath, 'utf8');
       const lines = raw.replace(/\r\n/g, '\n').split('\n');
       const isGenerated = GENERATED_FILE_RE.test(resolvedPath);
@@ -290,12 +332,13 @@ export class ToolExecutor {
     const pattern = glob?.trim() || '**/*';
     const uris = await vscode.workspace.findFiles(
       pattern,
-      '{**/node_modules/**,**/.git/**,**/dist/**,**/dist-test/**}',
+      '{**/node_modules/**,**/.git/**,**/.vscode/**,**/dist/**,**/dist-test/**}',
       150,
     );
     const rels = uris
-      .map((u) => path.relative(workspaceRoot, u.fsPath))
-      .filter((rel) => !isSensitiveRelativePath(rel))
+      .map((u) => checkWorkspacePathSafety(workspaceRoot, u.fsPath, { protectedRoots: this.protectedRoots }))
+      .filter((s) => s.safe && !s.sensitive && s.relativePath)
+      .map((s) => s.relativePath as string)
       .sort();
     return {
       ok: true,
@@ -315,13 +358,15 @@ export class ToolExecutor {
     const needle = trimmed.toLowerCase();
     const uris = await vscode.workspace.findFiles(
       '**/*',
-      '{**/node_modules/**,**/.git/**,**/dist/**,**/dist-test/**}',
+      '{**/node_modules/**,**/.git/**,**/.vscode/**,**/dist/**,**/dist-test/**}',
       200,
     );
 
     const matches: string[] = [];
     for (const uri of uris) {
-      const safety = checkWorkspacePathSafety(workspaceRoot, uri.fsPath);
+      const safety = checkWorkspacePathSafety(workspaceRoot, uri.fsPath, {
+        protectedRoots: this.protectedRoots,
+      });
       if (!safety.safe || safety.sensitive || !safety.resolvedPath || !safety.relativePath) {
         continue;
       }
@@ -355,13 +400,16 @@ export class ToolExecutor {
   }
 
   private async execEditFile(
-    resolvedPath: string | undefined,
+    workspaceRoot: string,
     relPath: string,
+    allowSensitive: boolean,
     args: Record<string, unknown>,
-  ): Promise<{ ok: boolean; output: string; touchedFile?: string }> {
-    if (!resolvedPath) {
-      return { ok: false, output: 'Missing resolved file path.' };
+  ): Promise<{ ok: boolean; output: string; touchedFile?: string; mutated?: boolean; revertedForDiagnostics?: boolean }> {
+    const verified = this.revalidateTargetPath(workspaceRoot, relPath, allowSensitive);
+    if (!verified.ok) {
+      return { ok: false, output: verified.error };
     }
+    const resolvedPath = verified.resolvedPath;
     const search = typeof args.search === 'string' ? args.search : '';
     const replace = typeof args.replace === 'string' ? args.replace : '';
     if (!search) {
@@ -369,10 +417,24 @@ export class ToolExecutor {
     }
 
     try {
+      await this.checkpoint?.recordFileBeforeWrite(relPath);
       const targetUri = vscode.Uri.file(resolvedPath);
       const doc = await vscode.workspace.openTextDocument(targetUri);
       const currentText = doc.getText();
-      const matched = matchSearchBlock(currentText, { search, replace });
+      const restored = restoreRedactedInEditBlock(
+        { search, replace },
+        this.secretTable ?? new Map<string, string>(),
+        currentText,
+      );
+      if (!restored.ok) {
+        return { ok: false, output: restored.reason };
+      }
+
+      const beforeErrors = readUriErrorMessages(targetUri);
+      const matched = matchSearchBlock(currentText, {
+        search: restored.search,
+        replace: restored.replace,
+      });
       if (!matched) {
         return { ok: false, output: 'SEARCH lines did not match the document.' };
       }
@@ -387,10 +449,23 @@ export class ToolExecutor {
       if (!ok) {
         return { ok: false, output: `VS Code could not apply edit to ${relPath}.` };
       }
+      const diagCheck = await revertIfNewDiagnostics({
+        targetUri,
+        originalText: currentText,
+        beforeErrors,
+      });
+      if (diagCheck.reverted) {
+        return {
+          ok: false,
+          revertedForDiagnostics: true,
+          output: `Reverted edit to ${relPath} because it introduced new diagnostic error(s): ${diagCheck.newErrors.slice(0, 3).join('; ')}`,
+        };
+      }
       return {
         ok: true,
         output: `Applied edit to ${relPath} (strategy: ${matched.strategy}; undoable with Cmd+Z).`,
         touchedFile: relPath,
+        mutated: true,
       };
     } catch (err) {
       return {
@@ -401,15 +476,19 @@ export class ToolExecutor {
   }
 
   private async execCreateFile(
-    resolvedPath: string | undefined,
+    workspaceRoot: string,
     relPath: string,
+    allowSensitive: boolean,
     args: Record<string, unknown>,
-  ): Promise<{ ok: boolean; output: string; touchedFile?: string }> {
-    if (!resolvedPath) {
-      return { ok: false, output: 'Missing resolved file path.' };
+  ): Promise<{ ok: boolean; output: string; touchedFile?: string; mutated?: boolean }> {
+    const verified = this.revalidateTargetPath(workspaceRoot, relPath, allowSensitive);
+    if (!verified.ok) {
+      return { ok: false, output: verified.error };
     }
+    const resolvedPath = verified.resolvedPath;
     const content = typeof args.content === 'string' ? args.content : '';
     try {
+      await this.checkpoint?.recordFileBeforeWrite(relPath);
       await fs.mkdir(path.dirname(resolvedPath), { recursive: true });
       const targetUri = vscode.Uri.file(resolvedPath);
       const edit = new vscode.WorkspaceEdit();
@@ -432,6 +511,7 @@ export class ToolExecutor {
         ok: true,
         output: `Created ${relPath} (${Buffer.byteLength(content, 'utf8')} bytes; undoable with Cmd+Z).`,
         touchedFile: relPath,
+        mutated: true,
       };
     } catch (err) {
       return {
@@ -442,17 +522,22 @@ export class ToolExecutor {
   }
 
   private async execCreateFolder(
-    resolvedPath: string | undefined,
+    workspaceRoot: string,
     relPath: string,
-  ): Promise<{ ok: boolean; output: string }> {
-    if (!resolvedPath) {
-      return { ok: false, output: 'Missing resolved folder path.' };
+    allowSensitive: boolean,
+  ): Promise<{ ok: boolean; output: string; mutated?: boolean }> {
+    const verified = this.revalidateTargetPath(workspaceRoot, relPath, allowSensitive);
+    if (!verified.ok) {
+      return { ok: false, output: verified.error };
     }
+    const resolvedPath = verified.resolvedPath;
     try {
+      await this.checkpoint?.recordFolderBeforeCreate(relPath);
       await fs.mkdir(resolvedPath, { recursive: true });
       return {
         ok: true,
         output: `Created folder ${relPath}.`,
+        mutated: true,
       };
     } catch (err) {
       return {
@@ -465,27 +550,135 @@ export class ToolExecutor {
   private async execRunCommand(
     workspaceRoot: string,
     cmd: string,
-  ): Promise<{ ok: boolean; output: string }> {
-    try {
-      const { stdout, stderr } = await execAsync(cmd, {
-        cwd: workspaceRoot,
-        timeout: COMMAND_TIMEOUT_MS,
-        maxBuffer: 1024 * 1024,
-      });
-      const combined = stripSecrets(`${stdout}\n${stderr}`.trim());
-      return {
-        ok: true,
-        output: combined ? combined.slice(0, MAX_COMMAND_OUTPUT_CHARS) : '(command exited 0 with no output)',
-      };
-    } catch (err) {
-      const e = err as { stdout?: string; stderr?: string; message?: string; killed?: boolean };
-      const detail = stripSecrets(
-        `${e.stdout ?? ''}\n${e.stderr ?? ''}\n${e.killed ? '[Timed out after 15s]' : e.message ?? ''}`.trim(),
-      );
-      return {
-        ok: false,
-        output: detail.slice(0, MAX_COMMAND_OUTPUT_CHARS) || 'Command failed.',
-      };
+  ): Promise<{ ok: boolean; output: string; mutated?: boolean; externalWarnings?: string[] }> {
+    const parsed = parseCommandArgs(cmd);
+    if (!parsed.ok) {
+      return { ok: false, output: `Permission denied: ${parsed.reason}` };
     }
+    await this.checkpoint?.prepareBeforeCommand(cmd);
+
+    const runResult = await new Promise<{ ok: boolean; output: string }>((resolve) => {
+      const child = spawn(parsed.program, parsed.args, {
+        cwd: workspaceRoot,
+        shell: false,
+        env: buildSanitizedChildEnv(process.env),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      let combinedBytes = 0;
+      const chunks: Buffer[] = [];
+      let truncatedCap = false;
+      let timedOut = false;
+      let aborted = false;
+
+      const appendChunk = (buf: Buffer) => {
+        if (combinedBytes >= 1024 * 1024) {
+          truncatedCap = true;
+          return;
+        }
+        const remaining = 1024 * 1024 - combinedBytes;
+        const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+        chunks.push(slice);
+        combinedBytes += slice.length;
+        if (buf.length > remaining) {
+          truncatedCap = true;
+        }
+      };
+
+      child.stdout?.on('data', appendChunk);
+      child.stderr?.on('data', appendChunk);
+
+      const killChild = () => {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          return;
+        }
+        setTimeout(() => {
+          if (child.exitCode === null) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // Ignore already dead
+            }
+          }
+        }, 1000).unref();
+      };
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killChild();
+      }, COMMAND_TIMEOUT_MS);
+
+      const onAbort = () => {
+        aborted = true;
+        killChild();
+      };
+      if (this.signal) {
+        if (this.signal.aborted) {
+          onAbort();
+        } else {
+          this.signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.signal?.removeEventListener('abort', onAbort);
+      };
+
+      child.on('error', (err) => {
+        cleanup();
+        const detail = stripSecrets(err.message || 'Command failed to start.');
+        resolve({ ok: false, output: detail });
+      });
+
+      child.on('close', (code) => {
+        cleanup();
+        const rawText = Buffer.concat(chunks).toString('utf8').trim();
+        const sanitized = stripSecrets(rawText);
+        const capNote = truncatedCap ? '\n[... output reached 1 MB buffer limit ...]' : '';
+        if (aborted) {
+          resolve({
+            ok: false,
+            output: `${sanitized}\n[Stopped by user]`.trim(),
+          });
+          return;
+        }
+        if (timedOut) {
+          resolve({
+            ok: false,
+            output: truncateToolOutput(`${sanitized}\n[Timed out after 15s]`.trim(), {
+              maxChars: MAX_COMMAND_OUTPUT_CHARS,
+            }).text,
+          });
+          return;
+        }
+        if (code === 0) {
+          resolve({
+            ok: true,
+            output: sanitized
+              ? truncateToolOutput(`${sanitized}${capNote}`, { maxChars: MAX_COMMAND_OUTPUT_CHARS }).text
+              : '(command exited 0 with no output)',
+          });
+          return;
+        }
+        const failDetail = `${sanitized}${capNote}\nCommand exited with code ${code}`.trim();
+        resolve({
+          ok: false,
+          output: truncateToolOutput(failDetail, { maxChars: MAX_COMMAND_OUTPUT_CHARS }).text,
+        });
+      });
+    });
+
+    const externalWarnings = (await this.checkpoint?.reconcileAfterCommand()) ?? [];
+    const warnSuffix =
+      externalWarnings.length > 0 ? `\n[Warning: ${externalWarnings.join('; ')}]` : '';
+    return {
+      ...runResult,
+      output: `${runResult.output}${warnSuffix}`.trim(),
+      mutated: true,
+      externalWarnings,
+    };
   }
 }

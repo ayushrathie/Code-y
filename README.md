@@ -1,43 +1,51 @@
 # Code-Y
 
-Offline-first AI coding assistant for VS Code, built for Apple Silicon Macs (`>= 16 GB RAM`). Runs local models through **Ollama** for fast everyday coding edits and lets you attach your own OpenAI-compatible Cloud API key for hard or multi-file tasks.
+**By Rathee Clan**
+
+A code editor for Apple Silicon Macs (`16 GB RAM or more`, `macOS 12 or later`) with local AI models through **Ollama** for small tasks and your own OpenAI-compatible API key for harder tasks.
+
+## Download for Mac (Primary)
+
+1. Download **`Code-Y.dmg`** from [GitHub Releases](https://github.com/ayushrathie/Code-y/releases/latest) (or via [codey.ratheefamily.com](https://codey.ratheefamily.com)).
+2. Open `Code-Y.dmg` and drag `Code-Y.app` into `/Applications`.
+3. Open **Code-Y** from `Applications` (press `Cmd+L` for the chat sidebar, or run **Code-Y: Set up local models** from the welcome screen or Command Palette to install/start Ollama via Homebrew and pull `qwen2.5-coder:7b` without a terminal).
+
+> **Note for unsigned builds:** If this release is not yet signed by Apple and macOS blocks launch, open **System Settings > Privacy & Security** and choose **Open Anyway**.
 
 ## Requirements
 
-- macOS on Apple Silicon (`arm64`) with **16 GB RAM or more**
-- [Ollama](https://ollama.com/) (`http://localhost:11434`)
-- VS Code (`^1.85.0`), VSCodium, or Antigravity (or install the standalone **Code-Y.app** macOS bundle)
+- Mac with Apple Silicon (`arm64`), **16 GB RAM or more**, running macOS 12 or later
+- [Ollama](https://ollama.com/) (`http://localhost:11434`, default local model `qwen2.5-coder:7b`) or an OpenAI-compatible Cloud API key (OpenRouter, Groq, Cerebras, DeepSeek, or custom endpoint)
 
-## Quick Install
+## VS Code Extension Install (Secondary)
+
+If you already use **VS Code** (`^1.85.0`), **VSCodium**, or **Antigravity**:
 
 ```bash
 curl -fsSL https://codey.ratheefamily.com/install.sh | bash
 ```
 
-## Manual Install from `.vsix`
+Or download `code-y.vsix` from [GitHub Releases](https://github.com/ayushrathie/Code-y/releases/latest), verify it with `shasum -a 256 -c code-y.vsix.sha256`, and install it from **Extensions** -> `...` -> **Install from VSIX...** (or `code --install-extension code-y.vsix`).
 
-1. Download `code-y.vsix` (and optionally verify with `shasum -a 256 -c code-y.vsix.sha256`).
-2. In VS Code / VSCodium / Antigravity, open **Extensions** -> `...` -> **Install from VSIX...** and select `code-y.vsix`, or install via CLI:
-   ```bash
-   code --install-extension code-y.vsix
-   ```
-3. Start Ollama before pulling models:
-   ```bash
-   OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 ollama serve >/tmp/code-y-ollama.log 2>&1 &
-   sleep 2 && ollama pull qwen2.5-coder:7b
-   ```
+If setting up Ollama manually in Terminal:
 
-## Privacy & Security
+```bash
+OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 ollama serve >/tmp/code-y-ollama.log 2>&1 &
+sleep 2 && ollama pull qwen2.5-coder:7b
+```
 
-- **Zero telemetry:** Code-Y collects no analytics, usage tracking, or machine identifiers.
-- **Keys in OS Keychain:** Cloud API keys are stored strictly in VS Code `SecretStorage` (macOS Keychain) and never written to workspace files or logs.
-- **On-device memory:** Your local Task Journal, Permission Audit Log, and chat history stay locally on your device. Journal summaries are never sent to cloud models unless explicitly enabled.
+## Privacy and Local Storage
 
-## Standalone macOS App & Local Development
+- Code-Y collects no analytics or usage data.
+- API keys are stored in the macOS Keychain via VS Code `SecretStorage` and are never written to workspace files.
+- Your task journal, permission log, and workspace chat history stay on your Mac.
+- Local tasks work offline once the model is downloaded.
+
+## Development and Packaging
 
 - **Extension source:** [`extension/`](extension/README.md) (`npm install && npm run typecheck && npm run build && npm test`)
-- **macOS `.app` / `.dmg` packaging:** [`packaging/`](packaging/README.md) (`./packaging/build-mac.sh`)
-- **Static release site (GitHub Pages):** [`docs/index.html`](docs/index.html) (`docs/install.sh`, `docs/CNAME`)
+- **macOS `.app` and `.dmg` build:** [`packaging/`](packaging/README.md) (`./packaging/build-mac.sh`, built on VSCodium with Open VSX)
+- **Website and installer:** [`docs/index.html`](docs/index.html), [`docs/install.sh`](docs/install.sh), [`docs/CNAME`](docs/CNAME)
 
 ## License
 

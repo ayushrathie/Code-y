@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { stripSecrets } from '../storage/sanitizer';
 
 export interface CapturedTerminalFailure {
   commandLine?: string;
@@ -81,9 +82,11 @@ export class TerminalFailureTracker implements vscode.Disposable {
               // Ignore stream read errors
             }
             this.lastFailure = {
-              commandLine: event.execution.commandLine?.value,
+              commandLine: event.execution.commandLine?.value
+                ? stripSecrets(event.execution.commandLine.value)
+                : undefined,
               exitCode: event.exitCode,
-              output: collected.trim(),
+              output: stripSecrets(collected.trim()),
               capturedAt: Date.now(),
             };
           }

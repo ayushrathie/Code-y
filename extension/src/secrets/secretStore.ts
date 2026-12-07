@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import * as vscode from 'vscode';
 
@@ -53,21 +53,30 @@ export class SecretStore {
   }
 
   async setCloudApiKey(apiKey: string): Promise<void> {
-    const clean = apiKey.trim();
+    const clean = apiKey.replace(/[\r\n]/g, '').trim();
     if (this.shouldUseMacKeychainCli()) {
       try {
-        await execFileAsync('/usr/bin/security', [
-          'add-generic-password',
-          '-U',
-          '-s',
-          MAC_KEYCHAIN_SERVICE,
-          '-a',
-          MAC_KEYCHAIN_ACCOUNT,
-          '-T',
-          '/usr/bin/security',
-          '-w',
-          clean,
-        ]);
+        await new Promise<void>((resolve, reject) => {
+          // Pass interactive script over stdin with hex encoding (-X) so the plaintext secret never appears in `ps` argv.
+          const hexSecret = Buffer.from(clean, 'utf8').toString('hex');
+          const proc = spawn('/usr/bin/security', ['-i'], {
+            stdio: ['pipe', 'ignore', 'pipe'],
+          });
+          let stderr = '';
+          proc.stderr?.on('data', (chunk: Buffer) => {
+            stderr += chunk.toString('utf8');
+          });
+          proc.on('error', reject);
+          proc.on('close', (code) => {
+            if (code === 0) {
+              resolve();
+            } else {
+              reject(new Error(stderr.trim() || `security -i exited with code ${code}`));
+            }
+          });
+          const cmd = `add-generic-password -U -s "${MAC_KEYCHAIN_SERVICE}" -a "${MAC_KEYCHAIN_ACCOUNT}" -T "/usr/bin/security" -X ${hexSecret}\n`;
+          proc.stdin?.end(cmd, 'utf8');
+        });
         return;
       } catch {
         // Fall back to SecretStorage

@@ -813,3 +813,87 @@ button:disabled {
   background: var(--cy-green-dim);
   color: var(--cy-green);
 }
+
+.agent-card {
+  margin: 6px 0 8px 0;
+  padding: 7px 9px;
+  background: var(--cy-surface-2);
+  border: 1px solid var(--cy-border);
+  border-radius: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.agent-meter {
+  font-size: 11px;
+  color: var(--cy-green);
+  font-family: var(--vscode-editor-font-family);
+}
+
+.agent-section summary {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--cy-muted);
+}
+
+.agent-plan-list {
+  list-style: none;
+  margin: 4px 0 0 0;
+  padding: 0;
+  font-size: 11.5px;
+}
+
+.plan-step.done {
+  color: var(--cy-green);
+}
+
+.plan-step.failed {
+  color: var(--cy-danger);
+}
+
+.agent-step-log {
+  margin-top: 4px;
+  max-height: 110px;
+  overflow-y: auto;
+  font-size: 11px;
+  color: var(--cy-muted);
+  font-family: var(--vscode-editor-font-family);
+}
+
+.agent-log-line {
+  padding: 1px 0;
+}
+
+.agent-reply-input {
+  flex: 1;
+  min-width: 110px;
+  padding: 4px 6px;
+  background: var(--cy-surface-2);
+  color: var(--cy-text);
+  border: 1px solid var(--cy-border);
+  border-radius: 5px;
+  font-size: 11.5px;
+}
+
+.agent-undo-wrap {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border: 1px solid rgba(255, 95, 109, 0.35);
+  border-radius: 7px;
+  background: rgba(255, 95, 109, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.agent-undo-note {
+  color: var(--cy-muted);
+}
+
+.agent-undo-warn {
+  color: var(--cy-warn);
+  font-weight: 600;
+}

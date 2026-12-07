@@ -9,6 +9,8 @@ out/
 # Environment & Secrets
 .env*
 .code-y/
+SECURITY_AUDIT.md
+design/multi-agent.md
 
 # OS & Packaging Caches / Artifacts
 .DS_Store

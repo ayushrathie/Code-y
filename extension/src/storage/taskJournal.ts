@@ -54,12 +54,13 @@ export class TaskJournal {
   }
 
   private async save(): Promise<void> {
-    await fs.mkdir(path.dirname(this.storageFilePath), { recursive: true });
+    await fs.mkdir(path.dirname(this.storageFilePath), { recursive: true, mode: 0o700 });
     await fs.writeFile(
       this.storageFilePath,
       JSON.stringify(this.entries, null, 2),
-      'utf8',
+      { encoding: 'utf8', mode: 0o600 },
     );
+    await fs.chmod(this.storageFilePath, 0o600).catch(() => {});
   }
 
   async addEntry(input: Omit<JournalEntry, 'id' | 'timestamp'>): Promise<JournalEntry> {
@@ -109,6 +110,12 @@ export class TaskJournal {
     }
     await this.save();
     return true;
+  }
+
+  async clearAll(): Promise<void> {
+    this.entries = [];
+    this.loaded = true;
+    await this.save();
   }
 
   /**

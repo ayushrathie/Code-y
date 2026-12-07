@@ -48,7 +48,9 @@ export interface StreamOptions {
   keepAlive?: string;
   temperature?: number;
   think?: boolean;
+  format?: Record<string, unknown> | 'json';
   tools?: ToolDefinition[];
+  cacheKey?: string;
   signal?: AbortSignal;
 }
 
@@ -64,6 +66,7 @@ export type StreamEvent =
       doneReason?: string;
       promptTokens?: number;
       completionTokens?: number;
+      cachedTokens?: number;
       tokensPerSec?: number;
       ttftMs?: number;
       latencyMs?: number;

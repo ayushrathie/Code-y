@@ -1,12 +1,16 @@
 import { execFile } from 'node:child_process';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import { promisify } from 'node:util';
 import * as vscode from 'vscode';
+import { buildSanitizedChildEnv, isSensitiveRelativePath } from '../tools/permissions';
 
 const execFileAsync = promisify(execFile);
 
 async function runGit(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
     cwd,
+    env: buildSanitizedChildEnv(process.env),
     maxBuffer: 1024 * 1024,
   });
   return stdout;
@@ -17,6 +21,9 @@ export async function getWorkspaceGitContext(): Promise<{
   status: string;
   diff: string;
 } | null> {
+  if (!vscode.workspace.isTrusted) {
+    return null;
+  }
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (!folder) {
     return null;
@@ -43,6 +50,11 @@ export async function getWorkspaceGitContext(): Promise<{
 }
 
 export async function confirmAndCommit(proposedMessage: string): Promise<boolean> {
+  if (!vscode.workspace.isTrusted) {
+    void vscode.window.showWarningMessage('Git commits are disabled in untrusted workspaces.');
+    return false;
+  }
+
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (!folder) {
     void vscode.window.showWarningMessage('Open a git workspace folder to commit.');
@@ -50,6 +62,33 @@ export async function confirmAndCommit(proposedMessage: string): Promise<boolean
   }
 
   const cwd = folder.uri.fsPath;
+  const porcelain = await runGit(cwd, ['status', '--porcelain']).catch(() => '');
+  const dirtyPaths = porcelain
+    .split('\n')
+    .map((line) => line.slice(3).trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean);
+
+  const blockedSensitive = dirtyPaths.filter((p) => isSensitiveRelativePath(p));
+  if (blockedSensitive.length > 0) {
+    void vscode.window.showErrorMessage(
+      `Refusing automatic "git add -A" because sensitive files are untracked/modified: ${blockedSensitive.slice(0, 3).join(', ')}. Stage intended files manually.`,
+    );
+    return false;
+  }
+
+  for (const rel of dirtyPaths) {
+    try {
+      const st = await fs.stat(path.join(cwd, rel));
+      if (st.size > 2 * 1024 * 1024) {
+        void vscode.window.showErrorMessage(
+          `Refusing automatic "git add -A" because "${rel}" exceeds 2 MB (${Math.round(st.size / 1024 / 1024)} MB). Stage large assets manually.`,
+        );
+        return false;
+      }
+    } catch {
+      // File may have been deleted
+    }
+  }
   const editedMessage = await vscode.window.showInputBox({
     prompt: 'Review or edit commit message before running git add & git commit',
     value: proposedMessage.trim(),

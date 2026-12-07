@@ -48,6 +48,12 @@ interface ActivityPayload {
 
 type PermissionMode = 'read-only' | 'ask' | 'auto-edit';
 type PrivacyLevel = 'local-only' | 'ask-before-cloud' | 'allow-cloud';
+type ChatMode = 'ask' | 'edit' | 'agent';
+
+interface AgentPlanStepItem {
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'failed' | 'skipped';
+}
 
 type ExtensionMessage =
   | {
@@ -59,6 +65,8 @@ type ExtensionMessage =
     }
   | {
       type: 'init';
+      byline?: string;
+      chatMode?: ChatMode;
       routeMode: 'auto' | 'local' | 'cloud';
       permissionMode: PermissionMode;
       privacyLevel: PrivacyLevel;
@@ -81,7 +89,24 @@ type ExtensionMessage =
       messageId: string;
       route: 'local' | 'cloud';
       model: string;
+      chatMode?: ChatMode;
       escalatedFrom?: string;
+    }
+  | { type: 'agentMeter'; messageId: string; meterText: string }
+  | { type: 'agentPlan'; messageId: string; steps: AgentPlanStepItem[] }
+  | {
+      type: 'agentQuestion';
+      requestId: string;
+      messageId: string;
+      question: string;
+      options?: string[];
+    }
+  | {
+      type: 'agentUndoDone';
+      messageId: string;
+      restoredCount: number;
+      deletedCount: number;
+      warnings?: string[];
     }
   | { type: 'thinkingDelta'; messageId: string; text: string }
   | { type: 'assistantDelta'; messageId: string; text: string }
@@ -96,6 +121,9 @@ type ExtensionMessage =
       proposedFiles?: ProposedFileItem[];
       proposedCommitMessage?: string;
       saveNoteCandidate?: string;
+      hasCheckpoint?: boolean;
+      undoDisclaimer?: string;
+      externalWarnings?: string[];
     }
   | { type: 'assistantError'; messageId: string; text: string }
   | {
@@ -122,6 +150,7 @@ declare function acquireVsCodeApi(): {
 const vscode = acquireVsCodeApi();
 
 const modelSelect = document.getElementById('modelSelect') as HTMLSelectElement;
+const chatModeSelect = document.getElementById('chatModeSelect') as HTMLSelectElement;
 const routeSelect = document.getElementById('routeSelect') as HTMLSelectElement;
 const permissionSelect = document.getElementById('permissionSelect') as HTMLSelectElement;
 const cloudPresetSelect = document.getElementById('cloudPresetSelect') as HTMLSelectElement;
@@ -150,6 +179,15 @@ const messageThoughtBoxes = new Map<
   { box: HTMLDetailsElement; summaryLabel: HTMLSpanElement; content: HTMLDivElement; startedAt: number }
 >();
 const messageActivities = new Map<string, { list: HTMLDivElement; items: Map<string, HTMLDivElement> }>();
+const messageAgentCards = new Map<
+  string,
+  {
+    root: HTMLDivElement;
+    meter: HTMLDivElement;
+    planBox: HTMLUListElement;
+    logBox: HTMLDivElement;
+  }
+>();
 
 let isStreaming = false;
 let isOllamaOnline = false;
@@ -182,15 +220,24 @@ function setStatus(state: 'idle' | 'loading' | 'running' | 'done' | 'error', tex
   statusLine.textContent = text;
 }
 
+let appByline = 'By Rathee Clan';
+
 function showEmptyStateIfNeeded(): void {
   if (messagesEl.children.length === 0) {
     const el = document.createElement('div');
     el.id = 'emptyState';
     el.className = 'empty-state';
-    el.innerHTML =
-      '<strong class="empty-brand">Code-Y</strong> <span class="empty-byline">By Rathee Clan</span><br>' +
-      'Ask to inspect, edit, or debug your workspace.<br>' +
-      '• Type <b>@</b> to attach files · <b>Cmd+K</b> inline · <b>Cmd+L</b> toggle panel';
+    const brand = document.createElement('strong');
+    brand.className = 'empty-brand';
+    brand.textContent = 'Code-Y';
+    const byline = document.createElement('span');
+    byline.className = 'empty-byline';
+    byline.textContent = appByline;
+    const hintLine = document.createElement('span');
+    hintLine.textContent = 'Ask to inspect, edit, or debug your workspace.';
+    const shortcutLine = document.createElement('span');
+    shortcutLine.textContent = 'Type @ to attach files · Cmd+K inline · Cmd+L toggle panel';
+    el.append(brand, ' ', byline, document.createElement('br'), hintLine, document.createElement('br'), shortcutLine);
     messagesEl.appendChild(el);
   }
 }
@@ -342,6 +389,7 @@ function startAssistantMessage(
   model: string,
   escalatedFrom?: string,
   initialText = '',
+  chatMode?: ChatMode,
 ): void {
   clearEmptyState();
   const card = document.createElement('div');
@@ -351,8 +399,9 @@ function startAssistantMessage(
   header.className = 'message-header';
   const tag = document.createElement('span');
   tag.className = 'model-tag';
+  const modeTag = chatMode === 'agent' ? 'AGENT (BETA) · ' : '';
   const escText = escalatedFrom ? ` (from ${escalatedFrom})` : '';
-  tag.textContent = `${route.toUpperCase()} · ${model}${escText}`;
+  tag.textContent = `${modeTag}${route.toUpperCase()} · ${model}${escText}`;
   header.appendChild(tag);
 
   const body = document.createElement('div');
@@ -362,6 +411,35 @@ function startAssistantMessage(
   }
 
   card.append(header, body);
+  if (chatMode === 'agent') {
+    const agentRoot = document.createElement('div');
+    agentRoot.className = 'agent-card';
+
+    const meter = document.createElement('div');
+    meter.className = 'agent-meter';
+    meter.textContent = 'Agent (Beta) · initializing...';
+
+    const planDetails = document.createElement('details');
+    planDetails.className = 'agent-section hidden';
+    planDetails.open = true;
+    const planSummary = document.createElement('summary');
+    planSummary.textContent = 'Plan';
+    const planBox = document.createElement('ul');
+    planBox.className = 'agent-plan-list';
+    planDetails.append(planSummary, planBox);
+
+    const logDetails = document.createElement('details');
+    logDetails.className = 'agent-section hidden';
+    const logSummary = document.createElement('summary');
+    logSummary.textContent = 'Step log';
+    const logBox = document.createElement('div');
+    logBox.className = 'agent-step-log';
+    logDetails.append(logSummary, logBox);
+
+    agentRoot.append(meter, planDetails, logDetails);
+    card.insertBefore(agentRoot, body);
+    messageAgentCards.set(messageId, { root: agentRoot, meter, planBox, logBox });
+  }
   messagesEl.appendChild(card);
   messageBodies.set(messageId, body);
   messageRawText.set(messageId, initialText);
@@ -542,6 +620,7 @@ function sendPrompt(): void {
   promptInput.value = '';
   autoResizeTextarea();
   mentionPopup.classList.add('hidden');
+  const chatMode = chatModeSelect.value as ChatMode;
   const routeMode = routeSelect.value as 'auto' | 'local' | 'cloud';
   const hard = hardToggle.checked;
   hardToggle.checked = false;
@@ -549,6 +628,7 @@ function sendPrompt(): void {
   vscode.postMessage({
     type: 'send',
     text,
+    chatMode,
     routeMode,
     hard,
     includeActiveFile,
@@ -575,6 +655,9 @@ modelSelect.addEventListener('focus', () => vscode.postMessage({ type: 'refreshM
 modelSelect.addEventListener('change', () =>
   vscode.postMessage({ type: 'selectModel', model: modelSelect.value }),
 );
+chatModeSelect.addEventListener('change', () => {
+  vscode.postMessage({ type: 'selectChatMode', chatMode: chatModeSelect.value });
+});
 routeSelect.addEventListener('change', () => {
   updateSelectorVisibility();
   vscode.postMessage({ type: 'selectRoute', routeMode: routeSelect.value });
@@ -725,6 +808,12 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
   const msg = event.data;
   switch (msg.type) {
     case 'init': {
+      if (msg.byline) {
+        appByline = msg.byline;
+      }
+      if (msg.chatMode) {
+        chatModeSelect.value = msg.chatMode;
+      }
       routeSelect.value = msg.routeMode;
       permissionSelect.value = msg.permissionMode;
       if (msg.cloudPreset) {
@@ -761,6 +850,7 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
       messageContainers.clear();
       messageThoughtBoxes.clear();
       messageActivities.clear();
+      messageAgentCards.clear();
       showEmptyStateIfNeeded();
       setStatus('idle', 'New chat ready');
       break;
@@ -848,8 +938,88 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
       break;
     }
     case 'assistantStart': {
-      startAssistantMessage(msg.messageId, msg.route, msg.model, msg.escalatedFrom);
+      startAssistantMessage(msg.messageId, msg.route, msg.model, msg.escalatedFrom, '', msg.chatMode);
       setStreaming(true);
+      break;
+    }
+    case 'agentMeter': {
+      const ac = messageAgentCards.get(msg.messageId);
+      if (ac) {
+        ac.meter.textContent = msg.meterText;
+      }
+      break;
+    }
+    case 'agentPlan': {
+      const ac = messageAgentCards.get(msg.messageId);
+      if (ac) {
+        ac.planBox.parentElement?.classList.remove('hidden');
+        ac.planBox.innerHTML = '';
+        const iconMap: Record<string, string> = {
+          done: '[x]',
+          in_progress: '[~]',
+          failed: '[!]',
+          skipped: '[-]',
+          pending: '[ ]',
+        };
+        for (const s of msg.steps) {
+          const li = document.createElement('li');
+          li.className = `plan-step ${s.status}`;
+          li.textContent = `${iconMap[s.status] ?? '[ ]'} ${s.title}`;
+          ac.planBox.appendChild(li);
+        }
+        scrollToBottom();
+      }
+      break;
+    }
+    case 'agentQuestion': {
+      const card = messageContainers.get(msg.messageId);
+      if (card) {
+        const box = document.createElement('div');
+        box.className = 'approval-card';
+        box.id = `question_${msg.requestId}`;
+        const qTitle = document.createElement('div');
+        qTitle.textContent = `Agent question: ${msg.question}`;
+        box.appendChild(qTitle);
+
+        const row = document.createElement('div');
+        row.className = 'row';
+        if (msg.options && msg.options.length > 0) {
+          for (const opt of msg.options) {
+            const btn = document.createElement('button');
+            btn.className = 'secondary';
+            btn.textContent = opt;
+            btn.onclick = () => {
+              box.remove();
+              vscode.postMessage({
+                type: 'agentQuestionResponse',
+                requestId: msg.requestId,
+                answer: opt,
+              });
+            };
+            row.appendChild(btn);
+          }
+        }
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'agent-reply-input';
+        input.placeholder = 'Type reply...';
+        const sendReply = document.createElement('button');
+        sendReply.textContent = 'Reply';
+        sendReply.onclick = () => {
+          const val = input.value.trim();
+          if (!val) return;
+          box.remove();
+          vscode.postMessage({
+            type: 'agentQuestionResponse',
+            requestId: msg.requestId,
+            answer: val,
+          });
+        };
+        row.append(input, sendReply);
+        box.appendChild(row);
+        card.appendChild(box);
+        scrollToBottom();
+      }
       break;
     }
     case 'thinkingDelta': {
@@ -896,7 +1066,15 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
       break;
     }
     case 'stepLog': {
-      // Activity timeline shows live step state cleanly
+      const ac = messageAgentCards.get(msg.messageId);
+      if (ac) {
+        ac.logBox.parentElement?.classList.remove('hidden');
+        const entry = document.createElement('div');
+        entry.className = 'agent-log-line';
+        entry.textContent = msg.text;
+        ac.logBox.appendChild(entry);
+        scrollToBottom();
+      }
       break;
     }
     case 'approvalRequest': {
@@ -1084,10 +1262,49 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
           actions.appendChild(noteBtn);
         }
 
+        if (msg.hasCheckpoint) {
+          const undoWrap = document.createElement('div');
+          undoWrap.className = 'agent-undo-wrap';
+          undoWrap.dataset.undoMessageId = msg.messageId;
+
+          const undoBtn = document.createElement('button');
+          undoBtn.className = 'danger';
+          undoBtn.textContent = 'Undo everything this run did';
+          undoBtn.onclick = () => {
+            undoBtn.disabled = true;
+            undoBtn.textContent = 'Restoring...';
+            vscode.postMessage({ type: 'undoAgentRun', messageId: msg.messageId });
+          };
+          undoWrap.appendChild(undoBtn);
+
+          const note = document.createElement('div');
+          note.className = 'agent-undo-note';
+          note.textContent =
+            msg.undoDisclaimer ??
+            'Undo restores workspace files only and cannot reverse side effects of commands (installs, network calls, or files outside the workspace).';
+          undoWrap.appendChild(note);
+
+          if (msg.externalWarnings && msg.externalWarnings.length > 0) {
+            const warn = document.createElement('div');
+            warn.className = 'agent-undo-warn';
+            warn.textContent = `Warning: ${msg.externalWarnings.join('; ')}`;
+            undoWrap.appendChild(warn);
+          }
+          card.appendChild(undoWrap);
+        }
+
         if (actions.childElementCount > 0) {
           card.appendChild(actions);
         }
         scrollToBottom();
+      }
+      break;
+    }
+    case 'agentUndoDone': {
+      const card = messageContainers.get(msg.messageId);
+      const wrap = card?.querySelector<HTMLDivElement>(`.agent-undo-wrap[data-undo-message-id="${msg.messageId}"]`);
+      if (wrap) {
+        wrap.textContent = `Restored ${msg.restoredCount} file(s), deleted ${msg.deletedCount} created file(s).`;
       }
       break;
     }

@@ -36,12 +36,13 @@ export class PermissionAuditLog {
   }
 
   private async save(): Promise<void> {
-    await fs.mkdir(path.dirname(this.storageFilePath), { recursive: true });
+    await fs.mkdir(path.dirname(this.storageFilePath), { recursive: true, mode: 0o700 });
     await fs.writeFile(
       this.storageFilePath,
       JSON.stringify(this.entries, null, 2),
-      'utf8',
+      { encoding: 'utf8', mode: 0o600 },
     );
+    await fs.chmod(this.storageFilePath, 0o600).catch(() => {});
   }
 
   async record(entry: Omit<PermissionAuditEntry, 'timestamp'>): Promise<PermissionAuditEntry> {
@@ -63,5 +64,11 @@ export class PermissionAuditLog {
   async listEntries(): Promise<PermissionAuditEntry[]> {
     await this.load();
     return [...this.entries].reverse();
+  }
+
+  async clearAll(): Promise<void> {
+    this.entries = [];
+    this.loaded = true;
+    await this.save();
   }
 }

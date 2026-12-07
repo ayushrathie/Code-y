@@ -9,24 +9,36 @@ permissions:
   contents: read
 
 jobs:
-  release:
+  build-vsix:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify tag matches extension/package.json version
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(node -e 'console.log(require("./extension/package.json").version)')"
+          if [[ "${TAG_VER}" != "${PKG_VER}" ]]; then
+            echo "Error: Tag (${GITHUB_REF_NAME}) does not match extension/package.json version (${PKG_VER})."
+            exit 1
+          fi
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: extension/package-lock.json
 
-      - name: Install extension dependencies
+      - name: Install extension dependencies and audit runtime packages
         working-directory: extension
-        run: npm ci
+        run: |
+          npm ci
+          npm audit --omit=dev --audit-level=high
 
       - name: Typecheck
         working-directory: extension
@@ -43,25 +55,124 @@ jobs:
       - name: Package VSIX and SHA-256 checksum
         working-directory: extension
         run: |
-          npx @vscode/vsce package --allow-missing-repository -o ../code-y.vsix
+          ./node_modules/.bin/vsce package --allow-missing-repository -o ../code-y.vsix
           cd ..
           sha256sum code-y.vsix > code-y.vsix.sha256
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload VSIX release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          files: |
+          name: vsix-assets
+          path: |
             code-y.vsix
             code-y.vsix.sha256
+          if-no-files-found: error
 
-      - name: Publish to Open VSX (optional)
-        if: ${{ env.OVSX_TOKEN != '' }}
-        env:
-          OVSX_TOKEN: ${{ secrets.OVSX_TOKEN }}
-        run: npx --yes ovsx publish code-y.vsix -p "${OVSX_TOKEN}"
+  build-mac-dmg:
+    runs-on: macos-14
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Publish to VS Code Marketplace (optional)
-        if: ${{ env.VSCE_PAT != '' }}
+      - name: Verify tag matches extension/package.json version
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(node -e 'console.log(require("./extension/package.json").version)')"
+          if [[ "${TAG_VER}" != "${PKG_VER}" ]]; then
+            echo "Error: Tag (${GITHUB_REF_NAME}) does not match extension/package.json version (${PKG_VER})."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Install extension dependencies
+        working-directory: extension
+        run: npm ci
+
+      - name: Build Code-Y.dmg (arm64)
         env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: npx --yes @vscode/vsce publish --packagePath code-y.vsix -p "${VSCE_PAT}"
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: ./packaging/build-mac.sh
+
+      - name: Upload macOS DMG release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mac-dmg-assets
+          path: |
+            packaging/dist/Code-Y.dmg
+            packaging/dist/Code-Y.dmg.sha256
+            packaging/dist/SIGNING_STATUS
+          if-no-files-found: error
+
+  release:
+    needs: [build-vsix, build-mac-dmg]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate release notes
+        shell: bash
+        run: |
+          DMG_SHA="$(awk '{print $1}' release-assets/Code-Y.dmg.sha256)"
+          VSIX_SHA="$(awk '{print $1}' release-assets/code-y.vsix.sha256)"
+          SIGNING_STATE="UNSIGNED"
+          if [[ -f release-assets/SIGNING_STATUS ]]; then
+            SIGNING_STATE="$(tr -d '[:space:]' < release-assets/SIGNING_STATUS)"
+          fi
+
+          if [[ "${SIGNING_STATE}" == "SIGNED_NOTARIZED" ]]; then
+            SIGNING_NOTE="Signed with Apple Developer ID (Hardened Runtime), notarized, and stapled."
+          else
+            SIGNING_NOTE="Unsigned ad-hoc build (not signed by Apple). On first launch, if macOS blocks Code-Y, open System Settings > Privacy & Security and select Open Anyway."
+          fi
+
+          {
+            echo "## Code-Y ${GITHUB_REF_NAME}"
+            echo ""
+            echo "### Signing & Notarization"
+            echo "${SIGNING_NOTE}"
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo "- \`Code-Y.dmg\`: \`${DMG_SHA}\`"
+            echo "- \`code-y.vsix\`: \`${VSIX_SHA}\`"
+            echo ""
+            if [[ -f CHANGELOG.md ]]; then
+              echo "### Changelog"
+              awk -v ver="${GITHUB_REF_NAME#v}" '
+                $0 ~ "^## \\[?" ver { in_sec=1; next }
+                /^## / && in_sec { exit }
+                in_sec { print }
+              ' CHANGELOG.md
+            fi
+          } > release-notes.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          body_path: release-notes.md
+          files: |
+            release-assets/Code-Y.dmg
+            release-assets/Code-Y.dmg.sha256
+            release-assets/code-y.vsix
+            release-assets/code-y.vsix.sha256

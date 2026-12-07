@@ -44,12 +44,14 @@ export class WorkspaceChatHistory {
   }
 
   private async save(workspaceKey: string): Promise<void> {
-    await fs.mkdir(this.storageDir, { recursive: true });
+    await fs.mkdir(this.storageDir, { recursive: true, mode: 0o700 });
+    const filePath = this.getFilePath(workspaceKey);
     await fs.writeFile(
-      this.getFilePath(workspaceKey),
+      filePath,
       JSON.stringify(this.messages, null, 2),
-      'utf8',
+      { encoding: 'utf8', mode: 0o600 },
     );
+    await fs.chmod(filePath, 0o600).catch(() => {});
   }
 
   async append(workspaceKey: string, item: Omit<StoredChatMessage, 'timestamp'>): Promise<void> {
@@ -71,8 +73,30 @@ export class WorkspaceChatHistory {
     await this.save(workspaceKey);
   }
 
+  async clearAllWorkspaces(): Promise<void> {
+    this.messages = [];
+    this.loadedForKey = undefined;
+    try {
+      const files = await fs.readdir(this.storageDir);
+      for (const f of files) {
+        if (/^chat-[0-9a-f]+\.json$/i.test(f)) {
+          await fs.rm(path.join(this.storageDir, f), { force: true });
+        }
+      }
+    } catch {
+      // Directory may not exist yet
+    }
+  }
+
   toPromptHistory(limit = 6): ChatMessage[] {
     return this.messages.slice(-limit).map((m) => ({
+      role: m.role,
+      content: m.text,
+    }));
+  }
+
+  toAllMessages(): ChatMessage[] {
+    return this.messages.map((m) => ({
       role: m.role,
       content: m.text,
     }));

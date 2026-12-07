@@ -95,24 +95,67 @@ export const AGENT_TOOL_DEFINITIONS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'run_command',
-      description: 'Run shell command (requires approval).',
+      description: 'Run command without shell (requires approval).',
       parameters: {
         type: 'object',
         properties: {
-          cmd: { type: 'string', description: 'Shell command.' },
+          cmd: { type: 'string', description: 'Executable and arguments (no shell operators).' },
         },
         required: ['cmd'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'update_plan',
+      description: 'Update the visible Agent task checklist.',
+      parameters: {
+        type: 'object',
+        properties: {
+          steps: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'failed', 'skipped'] },
+              },
+              required: ['title', 'status'],
+            },
+          },
+        },
+        required: ['steps'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'ask_user',
+      description: 'Pause and ask the user a concise clarification or unblock question instead of guessing.',
+      parameters: {
+        type: 'object',
+        properties: {
+          question: { type: 'string', description: 'Clear question for the user.' },
+          options: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional short choices for the user.',
+          },
+        },
+        required: ['question'],
       },
     },
   },
 ];
 
 export const TEXT_TOOL_PROTOCOL_FOOTER = `
-If you need to inspect or modify files or run a command, you may emit a fenced \`\`\`tool JSON block (one tool per block):
+If you need to inspect or modify files, run a command, update your checklist, or ask the user when blocked, emit a fenced \`\`\`tool JSON block (one tool per block):
 \`\`\`tool
 {"name": "read_file", "arguments": {"path": "src/index.ts", "startLine": 1, "endLine": 80}}
 \`\`\`
-Available tools: read_file(path, startLine?, endLine?), list_files(glob?), search_text(query), edit_file(path, search, replace), create_file(path, content), create_folder(path), run_command(cmd).
+Available tools: read_file(path, startLine?, endLine?), list_files(glob?), search_text(query), edit_file(path, search, replace), create_file(path, content), create_folder(path), run_command(cmd), update_plan(steps), ask_user(question, options?).
 Wait for the tool result before continuing. When no tool is needed, reply normally or with SEARCH/REPLACE edit blocks.
 `.trim();
 
@@ -124,6 +167,8 @@ const KNOWN_TOOL_NAMES = new Set([
   'create_file',
   'create_folder',
   'run_command',
+  'update_plan',
+  'ask_user',
 ]);
 
 export function normalizeNativeToolCall(raw: {
@@ -160,27 +205,21 @@ export function normalizeNativeToolCall(raw: {
 }
 
 /**
- * Parses fenced ```tool (or ```json containing {"name": ..., "arguments": ...}) blocks robustly.
+ * Parses explicit fenced ```tool blocks strictly (never executes plain ```json or arbitrary blocks).
  */
 export function parseTextToolCalls(rawReply: string): {
   calls: ToolCall[];
   malformedCount: number;
 } {
   const normalized = rawReply.replace(/\r\n/g, '\n');
-  const fenceRegex = /```(tool|json)?\s*\n([\s\S]*?)```/gi;
+  const fenceRegex = /```tool\s*\n([\s\S]*?)```/gi;
   const calls: ToolCall[] = [];
   let malformedCount = 0;
 
   let match: RegExpExecArray | null;
   while ((match = fenceRegex.exec(normalized)) !== null) {
-    const lang = (match[1] ?? '').toLowerCase();
-    const body = match[2].trim();
+    const body = match[1].trim();
     if (!body) {
-      continue;
-    }
-
-    // Only parse plain ```json blocks if they explicitly look like a tool call payload
-    if (lang !== 'tool' && !body.includes('"name"')) {
       continue;
     }
 
@@ -189,7 +228,7 @@ export function parseTextToolCalls(rawReply: string): {
       const items = Array.isArray(parsed) ? parsed : [parsed];
       for (const item of items) {
         if (!item || typeof item !== 'object') {
-          if (lang === 'tool') malformedCount++;
+          malformedCount++;
           continue;
         }
         const obj = item as Record<string, unknown>;
@@ -198,14 +237,12 @@ export function parseTextToolCalls(rawReply: string): {
         const tc = normalizeNativeToolCall({ name, arguments: args });
         if (tc) {
           calls.push(tc);
-        } else if (lang === 'tool') {
+        } else {
           malformedCount++;
         }
       }
     } catch {
-      if (lang === 'tool') {
-        malformedCount++;
-      }
+      malformedCount++;
     }
   }
 

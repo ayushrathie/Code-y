@@ -3,9 +3,11 @@ import { ValidationFailureReason } from './validator';
 export type RouteMode = 'auto' | 'local' | 'cloud';
 export type PrivacyLevel = 'local-only' | 'ask-before-cloud' | 'allow-cloud';
 export type TargetRoute = 'local' | 'cloud';
+export type ChatMode = 'ask' | 'edit' | 'agent';
 
 export interface RouteRequestInput {
   mode: RouteMode;
+  chatMode?: ChatMode;
   privacyLevel: PrivacyLevel;
   prompt: string;
   userMarkedHard?: boolean;
@@ -50,6 +52,7 @@ const SHORT_LOCAL_PATTERNS = [
 export function decideInitialRoute(input: RouteRequestInput): RouteDecision {
   const {
     mode,
+    chatMode = 'edit',
     privacyLevel,
     prompt,
     userMarkedHard = false,
@@ -107,6 +110,22 @@ export function decideInitialRoute(input: RouteRequestInput): RouteDecision {
     return {
       route: 'cloud',
       reason: 'User selected Cloud mode.',
+      requiresCloudApproval: privacyLevel === 'ask-before-cloud',
+    };
+  }
+
+  // Agent (Beta) defaults to the cloud provider unless the user explicitly picked Local.
+  if (chatMode === 'agent' && mode === 'auto') {
+    if (!hasCloudKey) {
+      return {
+        route: 'blocked',
+        reason: 'Agent (Beta) defaults to Cloud, but no cloud API key is configured. Add an API key or select Local.',
+        requiresCloudApproval: false,
+      };
+    }
+    return {
+      route: 'cloud',
+      reason: 'Agent (Beta) defaults to Cloud unless you pick Local.',
       requiresCloudApproval: privacyLevel === 'ask-before-cloud',
     };
   }

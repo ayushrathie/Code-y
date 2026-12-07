@@ -79,7 +79,7 @@ export function buildDeviceModelPlan(spec: DeviceHardwareSpec): DeviceModelPlan 
           tag: 'qwen2.5-coder:1.5b',
           approxSizeGb: 1.0,
           role: 'fast',
-          summary: 'Ultra-compact fast coder (~1.0 GB) — ideal for low-storage devices',
+          summary: 'Compact lightweight coder (~1.0 GB) — suited for low-storage Macs',
           tier: 'compact',
         },
         {
@@ -100,7 +100,7 @@ export function buildDeviceModelPlan(spec: DeviceHardwareSpec): DeviceModelPlan 
         tag: 'qwen2.5-coder:3b',
         approxSizeGb: 1.9,
         role: 'fast',
-        summary: 'Instant fast tier (~1.9 GB) — rapid comments, commits, and renames',
+        summary: 'Compact lightweight tier (~1.9 GB) — comments, commits, and renames',
         tier: 'performance',
       },
       {
@@ -144,20 +144,20 @@ export function buildDeviceModelPlan(spec: DeviceHardwareSpec): DeviceModelPlan 
     recommendedFast: 'qwen2.5-coder:1.5b',
     recommendedQuality: 'qwen2.5-coder:3b',
     maxSafeModelGb: 4.8,
-    note: 'Balanced tier: keeps large 14B/32B models separated so 16 GB / smaller SSD Macs stay fast without heavy swap.',
+    note: 'Balanced tier: keeps large 14B/32B models separated so 16 GB / smaller SSD Macs avoid heavy swap.',
     options: [
       {
         tag: 'qwen2.5-coder:3b',
         approxSizeGb: 1.9,
         role: 'quality',
-        summary: 'Recommended quality coder (~1.9 GB) — 2-3x faster on 16 GB Apple Silicon',
+        summary: 'Recommended lightweight coder (~1.9 GB) — lower memory footprint on 16 GB Apple Silicon',
         tier: 'balanced',
       },
       {
         tag: 'qwen2.5-coder:1.5b',
         approxSizeGb: 1.0,
         role: 'fast',
-        summary: 'Fast small tier (~1.0 GB) — near-instant small edits & commits',
+        summary: 'Compact small-task tier (~1.0 GB) — small edits & commits',
         tier: 'balanced',
       },
       {

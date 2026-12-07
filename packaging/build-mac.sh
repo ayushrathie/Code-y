@@ -7,24 +7,37 @@ PKG_DIR="${ROOT_DIR}/packaging"
 CACHE_DIR="${PKG_DIR}/.cache"
 DIST_DIR="${PKG_DIR}/dist"
 
+DEFAULT_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${EXT_DIR}/package.json")"
 VSCODIUM_VERSION="${VSCODIUM_VERSION:-1.143.17232}"
-CODEY_VERSION="${CODEY_VERSION:-0.1.0}"
+CODEY_VERSION="${CODEY_VERSION:-${DEFAULT_VERSION}}"
 VSCODIUM_ZIP="VSCodium-darwin-arm64-${VSCODIUM_VERSION}.zip"
 VSCODIUM_URL="https://github.com/VSCodium/vscodium/releases/download/${VSCODIUM_VERSION}/${VSCODIUM_ZIP}"
+VSCODIUM_SHA_URL="${VSCODIUM_URL}.sha256"
 
 # Stage and sign in /tmp (local APFS) so iCloud Desktop FileProvider does not attach FinderInfo xattrs.
 WORK_TMP="/tmp/code-y-mac-build"
 APP_STAGE="${WORK_TMP}/Code-Y.app"
 DMG_STAGE="${WORK_TMP}/dmg-stage"
+KEYCHAIN_PATH="${WORK_TMP}/build.keychain-db"
+CERT_PATH="${WORK_TMP}/devid.p12"
 APP_OUT="${DIST_DIR}/Code-Y.app"
-DMG_OUT="${DIST_DIR}/Code-Y-${CODEY_VERSION}-arm64.dmg"
+DMG_OUT="${DIST_DIR}/Code-Y.dmg"
+VSIX_OUT="${DIST_DIR}/code-y.vsix"
+
+cleanup_sensitive() {
+  if [[ -f "${KEYCHAIN_PATH}" ]]; then
+    security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
+  fi
+  rm -f "${CERT_PATH}"
+}
+trap cleanup_sensitive EXIT
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "Error: Phase 2 packaging requires macOS."
+  echo "Error: macOS packaging requires Darwin."
   exit 1
 fi
 
-echo "==> 1. Building and testing Phase 1 extension..."
+echo "==> 1. Building and testing extension (${CODEY_VERSION})..."
 node "${PKG_DIR}/assets/generate-icon.mjs" "${EXT_DIR}/media/code-y-logo.png"
 pushd "${EXT_DIR}" >/dev/null
 npm run typecheck
@@ -39,13 +52,23 @@ if [[ ! -f "${VSIX_PATH}" ]]; then
   exit 1
 fi
 
-echo "==> 2. Fetching VSCodium ${VSCODIUM_VERSION} (arm64)..."
+echo "==> 2. Fetching and verifying VSCodium ${VSCODIUM_VERSION} (arm64)..."
 mkdir -p "${CACHE_DIR}" "${DIST_DIR}"
+curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "${CACHE_DIR}/${VSCODIUM_ZIP}.sha256" "${VSCODIUM_SHA_URL}"
 if [[ ! -f "${CACHE_DIR}/${VSCODIUM_ZIP}" ]]; then
-  curl -fL --retry 3 -o "${CACHE_DIR}/${VSCODIUM_ZIP}" "${VSCODIUM_URL}"
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "${CACHE_DIR}/${VSCODIUM_ZIP}" "${VSCODIUM_URL}"
 else
   echo "Using cached ${CACHE_DIR}/${VSCODIUM_ZIP}"
 fi
+
+EXPECTED_VSCODIUM_SHA="$(awk 'NR==1 {print $1}' "${CACHE_DIR}/${VSCODIUM_ZIP}.sha256" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+ACTUAL_VSCODIUM_SHA="$(shasum -a 256 "${CACHE_DIR}/${VSCODIUM_ZIP}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+if [[ -z "${EXPECTED_VSCODIUM_SHA}" || ! "${EXPECTED_VSCODIUM_SHA}" =~ ^[0-9a-f]{64}$ || "${EXPECTED_VSCODIUM_SHA}" != "${ACTUAL_VSCODIUM_SHA}" ]]; then
+  echo "Error: SHA-256 verification failed for ${VSCODIUM_ZIP}."
+  rm -f "${CACHE_DIR}/${VSCODIUM_ZIP}"
+  exit 1
+fi
+echo "Verified VSCodium SHA-256: ${ACTUAL_VSCODIUM_SHA}"
 
 echo "==> 3. Extracting VSCodium.app -> ${APP_STAGE}..."
 rm -rf "${WORK_TMP}"
@@ -78,7 +101,9 @@ plist["CFBundleDisplayName"] = "Code-Y"
 plist["CFBundleExecutable"] = "Code-Y"
 plist["CFBundleIdentifier"] = "com.codey.ide"
 plist["CFBundleShortVersionString"] = codey_ver
+plist["CFBundleVersion"] = codey_ver
 plist["CFBundleIconFile"] = "Code-Y.icns"
+plist["NSHumanReadableCopyright"] = "Copyright © 2026 Ayush Rathee"
 if isinstance(plist.get("CFBundleURLTypes"), list):
     for item in plist["CFBundleURLTypes"]:
         if isinstance(item, dict) and "CFBundleURLSchemes" in item:
@@ -125,20 +150,24 @@ product_path = app_dir / "Contents" / "Resources" / "app" / "product.json"
 with open(product_path, "r", encoding="utf-8") as f:
     product = json.load(f)
 
+gallery_url = str(product.get("extensionsGallery", {}).get("serviceUrl", ""))
+if "open-vsx.org" not in gallery_url:
+    raise SystemExit(f"Error: Expected Open VSX gallery, found: {gallery_url}")
+
 product["nameShort"] = "Code-Y"
 product["nameLong"] = "Code-Y"
 product["applicationName"] = "code-y"
 product["dataFolderName"] = ".code-y"
 product["darwinBundleIdentifier"] = "com.codey.ide"
 product["urlProtocol"] = "code-y"
-product["reportIssueUrl"] = ""
+product["reportIssueUrl"] = "https://github.com/ayushrathie/Code-y/issues"
 cfg_defaults = product.get("configurationDefaults", {})
 cfg_defaults["workbench.secondarySideBar.defaultVisibility"] = "visible"
 cfg_defaults["workbench.startupEditor"] = "none"
 cfg_defaults["telemetry.telemetryLevel"] = "off"
 cfg_defaults["workbench.colorTheme"] = "Code-Y Obsidian Green"
-cfg_defaults["security.workspace.trust.startupPrompt"] = "never"
 cfg_defaults.pop("workbench.colorCustomizations", None)
+cfg_defaults.pop("security.workspace.trust.startupPrompt", None)
 product["configurationDefaults"] = cfg_defaults
 
 with open(product_path, "w", encoding="utf-8") as f:
@@ -166,12 +195,48 @@ unzip -q "${VSIX_PATH}" "extension/*" -d "${WORK_TMP}/vsix"
 mv "${WORK_TMP}/vsix/extension" "${BUILTIN_EXT_DIR}"
 rm -rf "${WORK_TMP}/vsix"
 
-echo "==> 7. Ad-hoc signing Code-Y.app for Apple Silicon..."
-xattr -cr "${APP_STAGE}" 2>/dev/null || true
-codesign --force --deep --sign - "${APP_STAGE}"
-codesign --verify --deep --strict "${APP_STAGE}"
+BUNDLED_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${BUILTIN_EXT_DIR}/package.json")"
+if [[ "${BUNDLED_VERSION}" != "${CODEY_VERSION}" ]]; then
+  echo "Error: Bundled extension version (${BUNDLED_VERSION}) != CODEY_VERSION (${CODEY_VERSION})."
+  exit 1
+fi
+echo "Verified bundled extension version: ${BUNDLED_VERSION}"
 
-echo "==> 8. Exporting Code-Y.app and preparing DMG..."
+xattr -cr "${APP_STAGE}" 2>/dev/null || true
+
+HAS_SIGNING_SECRETS=0
+if [[ -n "${APPLE_CERT_P12:-}" && -n "${APPLE_CERT_PASSWORD:-}" && -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+  HAS_SIGNING_SECRETS=1
+fi
+
+if (( HAS_SIGNING_SECRETS == 1 )); then
+  echo "==> 7. Signing Code-Y.app with Developer ID (Hardened Runtime)..."
+  echo "${APPLE_CERT_P12}" | base64 --decode > "${CERT_PATH}"
+  KEYCHAIN_PW="$(openssl rand -hex 24)"
+  security create-keychain -p "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}"
+  security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+  security unlock-keychain -p "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}"
+  security import "${CERT_PATH}" -k "${KEYCHAIN_PATH}" -P "${APPLE_CERT_PASSWORD}" -T /usr/bin/codesign -T /usr/bin/security
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}"
+  security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+  if [[ -z "${SIGN_IDENTITY}" ]]; then
+    echo "Error: No Developer ID Application identity found in imported certificate."
+    exit 1
+  fi
+
+  codesign --force --deep --options runtime --timestamp --entitlements "${PKG_DIR}/entitlements.mac.plist" --sign "${SIGN_IDENTITY}" "${APP_STAGE}"
+  codesign --verify --deep --strict "${APP_STAGE}"
+  SIGNING_STATE="SIGNED_NOTARIZED"
+else
+  echo "==> 7. Signing Code-Y.app ad-hoc (unsigned by Apple; signing secrets not configured)..."
+  codesign --force --deep --sign - "${APP_STAGE}"
+  codesign --verify --deep --strict "${APP_STAGE}"
+  SIGNING_STATE="UNSIGNED"
+fi
+
+echo "==> 8. Exporting Code-Y.app and preparing Code-Y.dmg..."
 rm -rf "${APP_OUT}" "${DMG_STAGE}"
 mkdir -p "${DMG_STAGE}"
 cp -R "${APP_STAGE}" "${APP_OUT}"
@@ -179,17 +244,34 @@ mv "${APP_STAGE}" "${DMG_STAGE}/Code-Y.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
 
 if [[ "${SKIP_DMG:-0}" == "1" ]]; then
-  shasum -a 256 "${VSIX_PATH}" > "${DIST_DIR}/code-y-${CODEY_VERSION}.vsix.sha256"
-  cp "${VSIX_PATH}" "${DIST_DIR}/code-y-${CODEY_VERSION}.vsix"
+  cp "${VSIX_PATH}" "${VSIX_OUT}"
+  (cd "${DIST_DIR}" && shasum -a 256 "code-y.vsix" > "code-y.vsix.sha256")
+  printf '%s\n' "${SIGNING_STATE}" > "${DIST_DIR}/SIGNING_STATUS"
   echo "SKIP_DMG=1 set; staged DMG folder at ${DMG_STAGE}"
 else
-  rm -f "${DMG_OUT}"
+  rm -f "${DMG_OUT}" "${DMG_OUT}.sha256"
   hdiutil create -volname "Code-Y" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_OUT}"
-  cp "${VSIX_PATH}" "${DIST_DIR}/code-y-${CODEY_VERSION}.vsix"
-  shasum -a 256 "${DMG_OUT}" > "${DMG_OUT}.sha256"
-  shasum -a 256 "${DIST_DIR}/code-y-${CODEY_VERSION}.vsix" > "${DIST_DIR}/code-y-${CODEY_VERSION}.vsix.sha256"
+
+  if (( HAS_SIGNING_SECRETS == 1 )); then
+    echo "==> 9. Signing, notarizing, and stapling Code-Y.dmg..."
+    codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG_OUT}"
+    xcrun notarytool submit "${DMG_OUT}" \
+      --apple-id "${APPLE_ID}" \
+      --team-id "${APPLE_TEAM_ID}" \
+      --password "${APPLE_APP_PASSWORD}" \
+      --wait
+    xcrun stapler staple "${DMG_OUT}"
+    xcrun stapler validate "${DMG_OUT}"
+  fi
+
+  cp "${VSIX_PATH}" "${VSIX_OUT}"
+  (cd "${DIST_DIR}" && shasum -a 256 "Code-Y.dmg" > "Code-Y.dmg.sha256")
+  (cd "${DIST_DIR}" && shasum -a 256 "code-y.vsix" > "code-y.vsix.sha256")
+  printf '%s\n' "${SIGNING_STATE}" > "${DIST_DIR}/SIGNING_STATUS"
   rm -rf "${WORK_TMP}"
-  echo "==> Done!"
+
+  echo "==> Done (${SIGNING_STATE})!"
   echo "App: ${APP_OUT}"
   echo "DMG: ${DMG_OUT}"
+  cat "${DIST_DIR}/Code-Y.dmg.sha256"
 fi

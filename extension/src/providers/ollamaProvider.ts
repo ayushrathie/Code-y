@@ -1,4 +1,5 @@
 import { ChatMessage, ComputeProvider, ModelInfo, StreamEvent, StreamOptions, ToolCall } from './types';
+import { validateOllamaBaseUrl } from './cloudPresets';
 import { isEmbeddingModel } from './modelFilter';
 import { normalizeNativeToolCall } from '../tools/toolProtocol';
 
@@ -40,7 +41,11 @@ interface OllamaChatChunk {
 }
 
 function normalizeBaseUrl(url: string): string {
-  return url.trim().replace(/\/+$/, '') || 'http://localhost:11434';
+  const checked = validateOllamaBaseUrl(url);
+  if (!checked.valid) {
+    throw new Error(checked.reason);
+  }
+  return checked.url;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -131,7 +136,17 @@ export class OllamaProvider implements ComputeProvider {
 
   async *stream(messages: ChatMessage[], opts: StreamOptions): AsyncIterable<StreamEvent> {
     const cfg = this.getConfig();
-    const baseUrl = normalizeBaseUrl(cfg.baseUrl);
+    let baseUrl: string;
+    try {
+      baseUrl = normalizeBaseUrl(cfg.baseUrl);
+    } catch (err) {
+      yield {
+        type: 'error',
+        code: 'UNREACHABLE',
+        message: err instanceof Error ? err.message : 'Invalid Ollama base URL.',
+      };
+      return;
+    }
     const startedAt = Date.now();
 
     yield { type: 'loading', model: opts.model };
@@ -154,6 +169,9 @@ export class OllamaProvider implements ComputeProvider {
       };
       if (includeThink && opts.think !== undefined) {
         payload.think = opts.think;
+      }
+      if (opts.format !== undefined) {
+        payload.format = opts.format;
       }
       if (includeTools && opts.tools && opts.tools.length > 0) {
         payload.tools = opts.tools;
@@ -341,6 +359,82 @@ export class OllamaProvider implements ComputeProvider {
           code: 'API_ERROR',
           message: err instanceof Error ? err.message : 'Streaming failed.',
         };
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  /**
+   * Streams `/api/pull` over HTTP and emits structured progress percentages without spawning a terminal.
+   */
+  async pullModel(
+    model: string,
+    onProgress?: (update: { status: string; percent?: number }) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const cleanModel = model.trim();
+    if (!cleanModel) {
+      throw new Error('Model name is required.');
+    }
+    const baseUrl = normalizeBaseUrl(this.getConfig().baseUrl);
+    const response = await fetch(`${baseUrl}/api/pull`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({ name: cleanModel, stream: true }),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      throw new Error(`Ollama returned HTTP ${response.status}: ${errText || response.statusText}`);
+    }
+    if (!response.body) {
+      throw new Error('Ollama returned an empty response while pulling model.');
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const trimmed = rawLine.trim();
+          if (!trimmed) {
+            continue;
+          }
+          let parsed: { status?: string; total?: number; completed?: number; error?: string };
+          try {
+            parsed = JSON.parse(trimmed) as {
+              status?: string;
+              total?: number;
+              completed?: number;
+              error?: string;
+            };
+          } catch {
+            continue;
+          }
+          if (parsed.error) {
+            throw new Error(parsed.error);
+          }
+          const percent =
+            typeof parsed.total === 'number' && parsed.total > 0 && typeof parsed.completed === 'number'
+              ? Math.max(0, Math.min(100, Math.round((parsed.completed / parsed.total) * 100)))
+              : undefined;
+          onProgress?.({
+            status: parsed.status ?? 'Downloading model...',
+            percent,
+          });
+        }
       }
     } finally {
       reader.releaseLock();

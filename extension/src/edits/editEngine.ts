@@ -3,6 +3,8 @@ import * as path from 'path';
 import { applySearchReplaceBlocks, matchSearchBlock, MatchStrategy } from './matcher';
 import { SearchReplaceBlock } from './parser';
 import { applyWithLiveVisualization } from './liveEditorWriter';
+import { readUriErrorMessages, revertIfNewDiagnostics } from './diagnosticsGuard';
+import { restoreRedactedInEditBlock } from '../storage/sanitizer';
 
 const PREVIEW_SCHEME = 'code-y-preview';
 
@@ -23,6 +25,12 @@ export class PreviewDocumentProvider implements vscode.TextDocumentContentProvid
   provideTextDocumentContent(uri: vscode.Uri): string {
     return this.contents.get(uri.toString()) ?? '';
   }
+}
+
+export interface ApplyPreviewResult {
+  applied: boolean;
+  revertedForDiagnostics?: boolean;
+  newErrors?: string[];
 }
 
 export interface PendingEditPreview {
@@ -47,9 +55,31 @@ export class EditEngine {
     document: vscode.TextDocument,
     blocks: SearchReplaceBlock[],
     hintLine?: number,
+    redactionTable?: Map<string, string>,
   ): { ok: true; preview: PendingEditPreview } | { ok: false; error: string } {
     const originalText = document.getText();
-    const result = applySearchReplaceBlocks(originalText, blocks, hintLine);
+    const restoredBlocks: SearchReplaceBlock[] = [];
+    for (const b of blocks) {
+      if (redactionTable || /\[REDACTED/i.test(b.search + '\n' + b.replace)) {
+        const restored = restoreRedactedInEditBlock(
+          b,
+          redactionTable ?? new Map<string, string>(),
+          originalText,
+        );
+        if (!restored.ok) {
+          return { ok: false, error: restored.reason };
+        }
+        restoredBlocks.push({
+          ...b,
+          search: restored.search,
+          replace: restored.replace,
+        });
+      } else {
+        restoredBlocks.push(b);
+      }
+    }
+
+    const result = applySearchReplaceBlocks(originalText, restoredBlocks, hintLine);
     if (!result.ok) {
       return { ok: false, error: result.error ?? 'Failed to match SEARCH/REPLACE block.' };
     }
@@ -67,7 +97,7 @@ export class EditEngine {
       preview: {
         targetUri: document.uri,
         previewUri,
-        blocks,
+        blocks: restoredBlocks,
         cursorLine: hintLine,
         updatedText: result.updatedText,
         strategies: result.appliedStrategies,
@@ -114,15 +144,23 @@ export class EditEngine {
   }
 
   async applyPreview(preview: PendingEditPreview): Promise<boolean> {
+    const res = await this.applyPreviewDetailed(preview);
+    return res.applied;
+  }
+
+  async applyPreviewDetailed(preview: PendingEditPreview): Promise<ApplyPreviewResult> {
     const doc = await vscode.workspace.openTextDocument(preview.targetUri);
+    const originalText = doc.getText();
+    const beforeErrors = readUriErrorMessages(preview.targetUri);
     this.previewProvider.deleteContent(preview.previewUri);
     await this.closePreviewTab(preview.previewUri);
 
+    let applied = false;
     // Animate block-by-block visibly in the editor when blocks match cleanly
     if (preview.blocks.length === 1) {
-      const m = matchSearchBlock(doc.getText(), preview.blocks[0], preview.cursorLine);
+      const m = matchSearchBlock(originalText, preview.blocks[0], preview.cursorLine);
       if (m) {
-        return applyWithLiveVisualization({
+        applied = await applyWithLiveVisualization({
           targetUri: preview.targetUri,
           startLine: m.startLine,
           endLineExclusive: m.endLine,
@@ -131,19 +169,39 @@ export class EditEngine {
       }
     }
 
-    const fullRange = new vscode.Range(
-      doc.positionAt(0),
-      doc.positionAt(doc.getText().length),
-    );
-
-    const edit = new vscode.WorkspaceEdit();
-    edit.replace(preview.targetUri, fullRange, preview.updatedText);
-    const applied = await vscode.workspace.applyEdit(edit);
-
-    if (applied) {
-      await vscode.window.showTextDocument(doc);
+    if (!applied) {
+      const fullRange = new vscode.Range(
+        doc.positionAt(0),
+        doc.positionAt(originalText.length),
+      );
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(preview.targetUri, fullRange, preview.updatedText);
+      applied = await vscode.workspace.applyEdit(edit);
+      if (applied) {
+        await vscode.window.showTextDocument(doc);
+      }
     }
-    return applied;
+
+    if (!applied) {
+      return { applied: false };
+    }
+
+    const diagCheck = await revertIfNewDiagnostics({
+      targetUri: preview.targetUri,
+      originalText,
+      beforeErrors,
+    });
+    if (diagCheck.reverted) {
+      void vscode.window.showWarningMessage(
+        `Code-Y reverted edit to ${path.basename(preview.targetUri.fsPath || 'file')} because it introduced new diagnostic error(s): ${diagCheck.newErrors.slice(0, 2).join('; ')}`,
+      );
+      return {
+        applied: false,
+        revertedForDiagnostics: true,
+        newErrors: diagCheck.newErrors,
+      };
+    }
+    return { applied: true };
   }
 
   async insertAtCursor(code: string): Promise<boolean> {

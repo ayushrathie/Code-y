@@ -1,9 +1,28 @@
+import * as crypto from 'node:crypto';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { OllamaProvider } from '../providers/ollamaProvider';
+import { LlamaServerProvider } from '../providers/llamaServerProvider';
+import { APP_BYLINE, DEFAULT_LOCAL_MODEL } from '../brand';
 import { OpenAICompatProvider } from '../providers/openaiCompatProvider';
-import { CloudPresetId, resolveCloudEndpoint } from '../providers/cloudPresets';
+import {
+  estimateCloudRequestCostUsd,
+  resolveCloudEndpoint,
+  validateOllamaBaseUrl,
+} from '../providers/cloudPresets';
+import { CloudPresetId } from '../providers/cloudPresets';
+import {
+  classifyPlannerTask,
+  selectContextByRelevance,
+} from '../context/contextPlanner';
+import {
+  computeEstimateErrorPct,
+  countMessagesTokensExact,
+  countTextTokensExact,
+} from '../context/tokenizer';
+import { HistoryCompactor } from '../context/historyCompactor';
+import { stripSecretsWithMap } from '../storage/sanitizer';
 import {
   pickPreferredLocalModel,
   resolveTieredLocalModel,
@@ -19,14 +38,37 @@ import {
   stripToolCallBlocksForDisplay,
 } from '../context/promptMemory';
 import { parseModelResponse, SearchReplaceBlock } from '../edits/parser';
+import {
+  buildEditResponseGrammar,
+  inspectEditCompletion,
+  isEditIntentRequest,
+  SEARCH_REPLACE_JSON_SCHEMA,
+} from '../edits/editGrammar';
+import {
+  findNewDiagnosticErrors,
+  readUriErrorMessages,
+} from '../edits/diagnosticsGuard';
+import {
+  findSymbolPositionsInDocument,
+  parseRenameRequest,
+} from '../edits/renameHelper';
 import { EditEngine, PendingEditPreview } from '../edits/editEngine';
 import {
+  ChatMode,
   decideEscalation,
   decideInitialRoute,
   EscalationLogEntry,
   PrivacyLevel,
   RouteMode,
 } from '../router/router';
+import { AgentCheckpointManager, UNDO_SCOPE_DISCLAIMER } from '../agent/checkpoint';
+import { extractPlanFromModelTurn } from '../agent/planParser';
+import { AgentRunBudget } from '../agent/runBudget';
+import {
+  detectProjectTestCommand,
+  normalizeVerifyFailureSignature,
+} from '../agent/verifyRunner';
+import { truncateToolOutput } from '../tools/outputTruncator';
 import { classifyTaskKind, TaskKind, validateLocalReply } from '../router/validator';
 import { TaskJournal } from '../storage/taskJournal';
 import { UsageLogger } from '../storage/usageLogger';
@@ -44,7 +86,10 @@ import { TerminalFailureTracker } from '../actions/debugHelper';
 import { confirmAndCreateFile, resolveSafeWorkspacePath } from '../actions/fileActions';
 import { confirmAndCommit } from '../actions/gitActions';
 import { PermissionAuditLog } from '../tools/auditLog';
-import { PermissionMode } from '../tools/permissions';
+import {
+  checkWorkspacePathSafety,
+  PermissionMode,
+} from '../tools/permissions';
 import { ApprovalDecision, ToolExecutor } from '../tools/toolExecutor';
 import { AGENT_TOOL_DEFINITIONS, MAX_AGENT_STEPS, parseTextToolCalls } from '../tools/toolProtocol';
 
@@ -62,6 +107,7 @@ interface PendingMessageContext {
   taskKind: TaskKind;
   route: 'local' | 'cloud';
   model: string;
+  redactionTable?: Map<string, string>;
 }
 
 export class ChatViewProvider implements vscode.WebviewViewProvider {
@@ -76,11 +122,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private lastWarmedModel = '';
   private lastWarmedAt = 0;
   private routeMode: RouteMode = 'auto';
+  private chatMode: ChatMode = 'edit';
   private permissionMode: PermissionMode = 'ask';
+  private confirmedRedactionDisable = false;
   private refreshTimer?: NodeJS.Timeout;
   private readonly pendingByMessage = new Map<string, PendingMessageContext>();
   private readonly pendingApprovals = new Map<string, (decision: ApprovalDecision) => void>();
+  private readonly pendingQuestions = new Map<string, (answer: string | null) => void>();
+  private readonly checkpointsByRun = new Map<string, AgentCheckpointManager>();
   private readonly promptMemory = new SessionPromptMemory();
+  private readonly historyCompactor = new HistoryCompactor({ keepRecentTurns: 4, epochSizeTurns: 4 });
   private attachedTerminalOutput?: string;
   public readonly escalationLogs: EscalationLogEntry[] = [];
 
@@ -99,11 +150,32 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     private readonly permissionLogView: PermissionLogViewProvider,
     private readonly workspaceState: vscode.Memento,
     private readonly terminalTracker?: TerminalFailureTracker,
+    private readonly llamaServerProvider?: LlamaServerProvider,
+    private readonly storageDir?: string,
   ) {
-    const cfg = vscode.workspace.getConfiguration('code-y');
-    this.selectedModel = cfg.get<string>('ollama.model', 'qwen2.5-coder:7b');
-    this.routeMode = cfg.get<RouteMode>('routing.mode', 'auto');
-    this.permissionMode = cfg.get<PermissionMode>('permissions.mode', 'ask');
+    this.selectedModel = this.readGlobalOrDefault('ollama.model', DEFAULT_LOCAL_MODEL);
+    this.routeMode = this.readGlobalOrDefault<RouteMode>('routing.mode', 'auto');
+    const configuredChat = this.readGlobalOrDefault<ChatMode>('chat.mode', 'edit');
+    this.chatMode = configuredChat === 'ask' || configuredChat === 'agent' ? configuredChat : 'edit';
+    const configuredPerm = this.readGlobalOrDefault<PermissionMode>('permissions.mode', 'ask');
+    this.permissionMode = vscode.workspace.isTrusted ? configuredPerm : 'read-only';
+  }
+
+  private readGlobalOrDefault<T>(key: string, fallback: T): T {
+    const inspected = vscode.workspace.getConfiguration('code-y').inspect<T>(key);
+    return inspected?.globalValue ?? inspected?.defaultValue ?? fallback;
+  }
+
+  public clearCheckpointsInMemory(): void {
+    this.checkpointsByRun.clear();
+  }
+
+  public resetInMemoryState(): void {
+    this.promptMemory.reset();
+    this.historyCompactor.reset();
+    this.pendingByMessage.clear();
+    this.checkpointsByRun.clear();
+    this.postMessage({ type: 'historyCleared' });
   }
 
   private getWorkspaceKey(): string {
@@ -138,10 +210,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           ]);
           this.postMessage({
             type: 'init',
+            byline: APP_BYLINE,
+            chatMode: this.chatMode,
             routeMode: this.routeMode,
-            permissionMode: this.permissionMode,
+            permissionMode: vscode.workspace.isTrusted ? this.permissionMode : 'read-only',
             privacyLevel: this.getPrivacyLevel(),
-            cloudPreset: vscode.workspace.getConfiguration('code-y').get<CloudPresetId>('cloud.preset', 'openrouter'),
+            cloudPreset: this.readGlobalOrDefault<CloudPresetId>('cloud.preset', 'openrouter'),
             hasCloudKey,
             history,
             workspaceFiles: ctxSnapshot.workspaceFiles,
@@ -206,8 +280,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
           break;
         }
+        case 'selectChatMode': {
+          const cm = msg.chatMode;
+          if (cm === 'ask' || cm === 'edit' || cm === 'agent') {
+            this.chatMode = cm;
+            await vscode.workspace
+              .getConfiguration('code-y')
+              .update('chat.mode', cm, vscode.ConfigurationTarget.Global);
+          }
+          break;
+        }
         case 'selectPermission': {
           const mode = msg.permissionMode;
+          if (!vscode.workspace.isTrusted) {
+            this.permissionMode = 'read-only';
+            this.postMessage({ type: 'permissionMode', permissionMode: 'read-only' });
+            this.postMessage({
+              type: 'status',
+              state: 'error',
+              text: 'Workspace is untrusted: permission mode is locked to Read-only.',
+            });
+            break;
+          }
           if (mode === 'read-only' || mode === 'ask' || mode === 'auto-edit') {
             this.permissionMode = mode;
             await vscode.workspace
@@ -246,6 +340,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         case 'clearHistory': {
           this.promptMemory.reset();
+          this.historyCompactor.reset();
           await this.chatHistory.clear(this.getWorkspaceKey());
           this.postMessage({ type: 'historyCleared' });
           break;
@@ -288,6 +383,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           if (route === 'auto' || route === 'local' || route === 'cloud') {
             this.routeMode = route;
           }
+          const cm = msg.chatMode;
+          if (cm === 'ask' || cm === 'edit' || cm === 'agent') {
+            this.chatMode = cm;
+          }
           if (text) {
             const mentioned = Array.isArray(msg.mentionedFiles)
               ? msg.mentionedFiles.map(String)
@@ -311,6 +410,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             resolve('reject');
             this.pendingApprovals.delete(reqId);
           }
+          for (const [qId, resolve] of this.pendingQuestions.entries()) {
+            resolve(null);
+            this.pendingQuestions.delete(qId);
+          }
           break;
         }
         case 'approvalResponse': {
@@ -320,6 +423,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           if (resolver && (dec === 'approve' || dec === 'always_workspace' || dec === 'reject')) {
             this.pendingApprovals.delete(reqId);
             resolver(dec);
+          }
+          break;
+        }
+        case 'agentQuestionResponse': {
+          const qId = String(msg.requestId ?? '');
+          const resolver = this.pendingQuestions.get(qId);
+          if (resolver) {
+            this.pendingQuestions.delete(qId);
+            const ans = typeof msg.answer === 'string' ? msg.answer.trim().slice(0, 2000) : '';
+            resolver(ans || null);
+          }
+          break;
+        }
+        case 'undoAgentRun': {
+          if (!vscode.workspace.isTrusted) {
+            void vscode.window.showWarningMessage('Undo checkpoint restore is disabled in untrusted workspaces.');
+            break;
+          }
+          const runId = String(msg.messageId ?? '');
+          const cp = this.checkpointsByRun.get(runId);
+          if (!cp) {
+            void vscode.window.showWarningMessage('Checkpoint for this run is no longer available.');
+            break;
+          }
+          const restore = await cp.restoreAll();
+          for (const rel of [...restore.restoredFiles, ...restore.deletedFiles]) {
+            this.promptMemory.invalidateFile(rel);
+          }
+          this.checkpointsByRun.delete(runId);
+          this.postMessage({
+            type: 'agentUndoDone',
+            messageId: runId,
+            restoredCount: restore.restoredFiles.length,
+            deletedCount: restore.deletedFiles.length,
+            warnings: restore.externalChangeWarnings,
+          });
+          if (restore.externalChangeWarnings.length > 0) {
+            void vscode.window.showWarningMessage(
+              `Workspace files restored, but command side effects outside workspace remain: ${restore.externalChangeWarnings.join('; ')}`,
+            );
           }
           break;
         }
@@ -367,6 +510,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         }
         case 'createNewFile': {
+          if (!vscode.workspace.isTrusted) {
+            void vscode.window.showWarningMessage('File creation is disabled in untrusted workspaces.');
+            break;
+          }
           const filePath = String(msg.path ?? '').trim();
           const content = String(msg.content ?? '');
           const messageId = String(msg.messageId ?? '');
@@ -386,6 +533,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         }
         case 'commitGit': {
+          if (!vscode.workspace.isTrusted) {
+            void vscode.window.showWarningMessage('Git commits are disabled in untrusted workspaces.');
+            break;
+          }
           const commitMessage = String(msg.message ?? '').trim();
           if (commitMessage) {
             await confirmAndCommit(commitMessage);
@@ -393,7 +544,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         }
           case 'saveProjectNote': {
-            const note = String(msg.note ?? '').trim();
+            if (!vscode.workspace.isTrusted) {
+              void vscode.window.showWarningMessage('Project notes are disabled in untrusted workspaces.');
+              break;
+            }
+            const note = String(msg.note ?? '').trim().slice(0, 500);
             const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
             if (note && root) {
               await appendProjectNote(root, note);
@@ -523,24 +678,39 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private getCloudModelName(): string {
-    const cfg = vscode.workspace.getConfiguration('code-y');
-    const preset = cfg.get<CloudPresetId>('cloud.preset', 'openrouter');
+    const preset = this.readGlobalOrDefault<CloudPresetId>('cloud.preset', 'openrouter');
     return resolveCloudEndpoint(
       preset,
-      cfg.get<string>('cloud.baseUrl', ''),
-      cfg.get<string>('cloud.model', ''),
+      this.readGlobalOrDefault<string>('cloud.baseUrl', ''),
+      this.readGlobalOrDefault<string>('cloud.model', ''),
     ).model;
   }
 
-  private getPrivacyLevel(): PrivacyLevel {
-    return vscode.workspace
-      .getConfiguration('code-y')
-      .get<PrivacyLevel>('privacy.level', 'ask-before-cloud');
+  private getCloudDestinationSummary(): { host: string; model: string } {
+    const preset = this.readGlobalOrDefault<CloudPresetId>('cloud.preset', 'openrouter');
+    const resolved = resolveCloudEndpoint(
+      preset,
+      this.readGlobalOrDefault<string>('cloud.baseUrl', ''),
+      this.readGlobalOrDefault<string>('cloud.model', ''),
+    );
+    let host = resolved.baseUrl;
+    try {
+      host = new URL(resolved.baseUrl).host;
+    } catch {
+      // Keep raw string if invalid; OpenAICompatProvider validates strictly before sending
+    }
+    return { host, model: resolved.model };
   }
 
-  private async confirmCloudCall(reason: string): Promise<boolean> {
+  private getPrivacyLevel(): PrivacyLevel {
+    return this.readGlobalOrDefault<PrivacyLevel>('privacy.level', 'ask-before-cloud');
+  }
+
+  private async confirmCloudCall(reason: string, contextSummary?: string): Promise<boolean> {
+    const dest = this.getCloudDestinationSummary();
+    const detailLine = contextSummary ? `\nContext: ${contextSummary}` : '';
     const choice = await vscode.window.showInformationMessage(
-      `Code-Y wants to call your configured cloud model (${reason}).`,
+      `Code-Y wants to call cloud host "${dest.host}" (${dest.model}) — ${reason}.${detailLine}`,
       { modal: false },
       'Allow Once',
       'Always Allow',
@@ -639,6 +809,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  setConfirmedRedactionDisable(confirmed: boolean): void {
+    this.confirmedRedactionDisable = confirmed;
+  }
+
   private async handleFileEditAction(
     messageId: string,
     filePath: string,
@@ -653,7 +827,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     const doc = await vscode.workspace.openTextDocument(group.targetUri);
     if (!group.preview) {
-      const prepared = this.editEngine.prepareEdit(doc, group.blocks, group.cursorLine);
+      const prepared = this.editEngine.prepareEdit(
+        doc,
+        group.blocks,
+        group.cursorLine,
+        pending.redactionTable,
+      );
       if (!prepared.ok) {
         void vscode.window.showErrorMessage(`Could not match edit for ${filePath}: ${prepared.error}`);
         if (pending.route === 'local') {
@@ -677,6 +856,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     if (action === 'reject') {
       await this.editEngine.rejectPreview(group.preview);
+      this.historyCompactor.pinDecision(`Rejected edit to ${filePath}`);
+      this.historyCompactor.pinFile(filePath);
       this.postMessage({ type: 'editOutcome', messageId, filePath, outcome: 'rejected' });
       await this.recordTaskJournalEntry({
         filesTouched: [filePath],
@@ -697,12 +878,39 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
-    const errorsBefore = vscode.languages
-      .getDiagnostics(group.targetUri)
-      .filter((d) => d.severity === vscode.DiagnosticSeverity.Error).length;
-
-    const applied = await this.editEngine.applyPreview(group.preview);
-    if (!applied) {
+    const applyRes = await this.editEngine.applyPreviewDetailed(group.preview);
+    if (!applyRes.applied) {
+      if (applyRes.revertedForDiagnostics) {
+        const detail =
+          applyRes.newErrors?.slice(0, 3).join('; ') ||
+          'Diagnostics reported new error(s) after applying edit.';
+        this.historyCompactor.pinDecision(`Reverted edit to ${filePath}`);
+        this.historyCompactor.pinError(detail);
+        this.historyCompactor.pinFile(filePath);
+        this.postMessage({ type: 'editOutcome', messageId, filePath, outcome: 'rejected' });
+        this.postMessage({
+          type: 'status',
+          state: 'error',
+          text: `Reverted edit to ${filePath}: ${detail}`,
+        });
+        await this.recordTaskJournalEntry({
+          filesTouched: [filePath],
+          outcome: 'rejected',
+          route: pending.route,
+          promptText: pending.promptText,
+          replyText: '',
+        });
+        if (pending.route === 'local') {
+          await this.tryEscalateToCloud(
+            pending.promptText,
+            pending.taskKind,
+            pending.model,
+            'syntax_error_after_apply',
+            detail,
+          );
+        }
+        return;
+      }
       void vscode.window.showErrorMessage(`Failed to apply edit to ${filePath}.`);
       return;
     }
@@ -716,29 +924,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       promptText: pending.promptText,
       replyText: group.blocks.map((b) => b.replace).join('\n'),
     });
-
-    await new Promise((r) => setTimeout(r, 300));
-    const errorsAfter = vscode.languages
-      .getDiagnostics(group.targetUri)
-      .filter((d) => d.severity === vscode.DiagnosticSeverity.Error).length;
-
-    if (errorsAfter > errorsBefore && pending.route === 'local') {
-      const choice = await vscode.window.showWarningMessage(
-        `Applied edit introduced ${errorsAfter - errorsBefore} new error(s) in ${filePath}. Escalate to cloud?`,
-        'Escalate to Cloud',
-        'Keep Edit',
-      );
-      if (choice === 'Escalate to Cloud') {
-        await vscode.commands.executeCommand('undo');
-        await this.tryEscalateToCloud(
-          pending.promptText,
-          pending.taskKind,
-          pending.model,
-          'syntax_error_after_apply',
-          'Diagnostics reported new error(s) after applying local edit.',
-        );
-      }
-    }
   }
 
   private async tryEscalateToCloud(
@@ -789,6 +974,130 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  private async tryHandleRenameRequest(promptText: string): Promise<boolean> {
+    const parsed = parseRenameRequest(promptText);
+    const editor = vscode.window.activeTextEditor;
+    if (!parsed || !editor || !vscode.workspace.isTrusted || this.permissionMode === 'read-only') {
+      return false;
+    }
+
+    const doc = editor.document;
+    const positions = findSymbolPositionsInDocument(
+      doc.getText(),
+      parsed.fromName,
+      editor.selection.active.line,
+    );
+    if (positions.length === 0) {
+      return false;
+    }
+
+    let workspaceEdit: vscode.WorkspaceEdit | undefined;
+    for (const candidate of positions.slice(0, 3)) {
+      try {
+        const res = await vscode.commands.executeCommand<vscode.WorkspaceEdit | undefined>(
+          'vscode.executeDocumentRenameProvider',
+          doc.uri,
+          new vscode.Position(candidate.line, candidate.character),
+          parsed.toName,
+        );
+        if (res && res.size > 0) {
+          workspaceEdit = res;
+          break;
+        }
+      } catch {
+        // No rename provider at this position or language has no rename support; try next or fall back to model.
+      }
+    }
+
+    if (!workspaceEdit) {
+      return false;
+    }
+
+    const snapshots: Array<{ uri: vscode.Uri; originalText: string; beforeErrors: string[] }> = [];
+    for (const [uri] of workspaceEdit.entries()) {
+      const targetDoc = await vscode.workspace.openTextDocument(uri);
+      snapshots.push({
+        uri,
+        originalText: targetDoc.getText(),
+        beforeErrors: readUriErrorMessages(uri),
+      });
+    }
+
+    const applied = await vscode.workspace.applyEdit(workspaceEdit);
+    if (!applied) {
+      return false;
+    }
+
+    await new Promise((r) => setTimeout(r, 250));
+    const addedErrors: string[] = [];
+    for (const snap of snapshots) {
+      const afterErrors = readUriErrorMessages(snap.uri);
+      addedErrors.push(...findNewDiagnosticErrors(snap.beforeErrors, afterErrors));
+    }
+
+    if (addedErrors.length > 0) {
+      const revertEdit = new vscode.WorkspaceEdit();
+      for (const snap of snapshots) {
+        const curDoc = await vscode.workspace.openTextDocument(snap.uri);
+        const fullRange = new vscode.Range(
+          curDoc.positionAt(0),
+          curDoc.positionAt(curDoc.getText().length),
+        );
+        revertEdit.replace(snap.uri, fullRange, snap.originalText);
+      }
+      await vscode.workspace.applyEdit(revertEdit);
+      void vscode.window.showWarningMessage(
+        `Code-Y reverted rename "${parsed.fromName}" -> "${parsed.toName}" because diagnostics reported new error(s): ${addedErrors.slice(0, 2).join('; ')}`,
+      );
+      return false;
+    }
+
+    const touchedPaths = snapshots.map((s) => vscode.workspace.asRelativePath(s.uri));
+    for (const rel of touchedPaths) {
+      this.promptMemory.invalidateFile(rel);
+    }
+
+    const workspaceKey = this.getWorkspaceKey();
+    const messageId = `rename_${Date.now()}`;
+    const summaryText = `Renamed \`${parsed.fromName}\` to \`${parsed.toName}\` across ${touchedPaths.length} file(s) using VS Code's rename provider (undoable with Cmd+Z).`;
+
+    this.postMessage({ type: 'userMessage', text: promptText });
+    this.postMessage({
+      type: 'assistantStart',
+      messageId,
+      route: 'local',
+      model: 'vscode-rename',
+    });
+    this.postMessage({ type: 'assistantDelta', messageId, text: summaryText });
+    this.postMessage({
+      type: 'assistantDone',
+      messageId,
+      statusText: 'VS Code Rename Provider',
+    });
+
+    await this.chatHistory.append(workspaceKey, {
+      id: `usr_${Date.now()}`,
+      role: 'user',
+      text: promptText,
+    });
+    await this.chatHistory.append(workspaceKey, {
+      id: messageId,
+      role: 'assistant',
+      text: summaryText,
+      route: 'local',
+      model: 'vscode-rename',
+      statusText: 'VS Code Rename Provider',
+    });
+    await this.recordTaskJournalEntry({
+      filesTouched: touchedPaths,
+      outcome: 'accepted',
+      route: 'local',
+      promptText,
+      replyText: summaryText,
+    });
+    return true;
+  }
+
   public async handlePrompt(
     promptText: string,
     opts?: {
@@ -805,6 +1114,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.activeAbort.abort();
     }
 
+    if (this.chatMode !== 'ask' && (await this.tryHandleRenameRequest(promptText))) {
+      return;
+    }
+
     if (this.cachedModels.length === 0) {
       await this.refreshModels();
     }
@@ -812,10 +1125,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const privacyLevel = this.getPrivacyLevel();
     const hasCloudKey = await this.secretStore.hasCloudApiKey();
     const contextSnapshot = await gatherEditorContext(opts?.mentionedFiles ?? []);
-    const taskKind = classifyTaskKind(promptText, opts?.isDebug);
+    const taskKind =
+      this.chatMode === 'ask' ? 'explain' : classifyTaskKind(promptText, opts?.isDebug);
 
     const decision = decideInitialRoute({
       mode: this.routeMode,
+      chatMode: this.chatMode,
       privacyLevel,
       prompt: promptText,
       userMarkedHard: opts?.userMarkedHard,
@@ -844,7 +1159,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     if (decision.route === 'cloud' && decision.requiresCloudApproval) {
-      const approved = await this.confirmCloudCall(decision.reason);
+      const ctxParts = [
+        contextSnapshot.activeFilePath ? `active: ${contextSnapshot.activeFilePath}` : '',
+        opts?.mentionedFiles?.length ? `${opts.mentionedFiles.length} @file(s)` : '',
+        opts?.terminalOutput ? 'terminal output' : '',
+      ].filter(Boolean);
+      const approved = await this.confirmCloudCall(
+        decision.reason,
+        ctxParts.length > 0 ? ctxParts.join(', ') : 'prompt only',
+      );
       if (!approved) {
         this.postMessage({ type: 'status', state: 'idle', text: 'Cloud request cancelled.' });
         return;
@@ -923,9 +1246,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const workspaceKey = this.getWorkspaceKey();
     await this.chatHistory.load(workspaceKey);
 
-    const sendJournalToCloud = vscode.workspace
-      .getConfiguration('code-y')
-      .get<boolean>('privacy.sendJournalToCloud', false);
+    const sendJournalToCloud = this.readGlobalOrDefault<boolean>('privacy.sendJournalToCloud', false);
 
     const journalSummaryBlock =
       params.route === 'local' || sendJournalToCloud
@@ -937,7 +1258,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     const rootPath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     const projectNotesBlock = rootPath
-      ? await readProjectNotesBlock(rootPath)
+      ? await readProjectNotesBlock(rootPath, vscode.workspace.isTrusted)
       : undefined;
 
     const needsWorkspaceTools =
@@ -948,7 +1269,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       Boolean(params.mentionedFiles && params.mentionedFiles.length > 0) ||
       !contextSnapshot.activeFilePath;
     const enableTools =
-      params.taskKind !== 'commit' && params.taskKind !== 'explain' && needsWorkspaceTools;
+      vscode.workspace.isTrusted &&
+      this.chatMode !== 'ask' &&
+      (this.chatMode === 'agent' ||
+        (params.taskKind !== 'commit' && params.taskKind !== 'explain' && needsWorkspaceTools));
     const dedup = this.promptMemory.checkAndRemember({
       workspaceFiles: contextSnapshot.workspaceFiles,
       activeFilePath: params.includeActiveFile === false ? undefined : contextSnapshot.activeFilePath,
@@ -958,14 +1282,150 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       mentionedFiles: contextSnapshot.mentionedFiles,
     });
 
+    const cfg = vscode.workspace.getConfiguration('code-y');
+    const appBool = (key: string, fallback: boolean): boolean => {
+      const inspected = cfg.inspect<boolean>(key);
+      return inspected?.globalValue ?? inspected?.defaultValue ?? fallback;
+    };
+    const appString = (key: string, fallback = ''): string => {
+      const inspected = cfg.inspect<string>(key);
+      return (inspected?.globalValue ?? inspected?.defaultValue ?? fallback).trim();
+    };
+    const appNumber = (key: string, fallback: number): number => {
+      const inspected = cfg.inspect<number>(key);
+      return inspected?.globalValue ?? inspected?.defaultValue ?? fallback;
+    };
+
+    const experimentalLlamaEnabled =
+      params.route === 'local' &&
+      vscode.workspace.isTrusted &&
+      Boolean(this.llamaServerProvider) &&
+      appBool('llamaServer.enabled', false);
+    const experimentalLlamaModels = experimentalLlamaEnabled
+      ? await this.llamaServerProvider!.listModels().catch(() => [])
+      : [];
+    const usingLlamaServer = experimentalLlamaModels.length > 0;
+
+    const isDirectLocalEdit =
+      params.route === 'local' &&
+      !enableTools &&
+      Boolean(targetDocText) &&
+      params.taskKind !== 'new_file' &&
+      isEditIntentRequest(params.taskKind, params.promptText);
+
+    const useOllamaJsonSchema = isDirectLocalEdit && !usingLlamaServer;
+    const useLlamaGrammar =
+      isDirectLocalEdit && usingLlamaServer && appBool('llamaServer.useGrammar', true);
+
+    const tokenSaverEnabled =
+      params.route === 'cloud' && this.readGlobalOrDefault<boolean>('tokenSaver.enabled', true);
+    const useContextPlanner =
+      tokenSaverEnabled && this.readGlobalOrDefault<boolean>('tokenSaver.contextPlanner', true);
+    const useOutputControl =
+      tokenSaverEnabled && this.readGlobalOrDefault<boolean>('tokenSaver.outputControl', true);
+    const usePromptCacheParams =
+      tokenSaverEnabled && this.readGlobalOrDefault<boolean>('tokenSaver.promptCacheParams', true);
+    const useToolOutputTruncation =
+      tokenSaverEnabled && this.readGlobalOrDefault<boolean>('tokenSaver.toolOutputTruncation', true);
+    const useHistoryCompaction =
+      tokenSaverEnabled && this.readGlobalOrDefault<boolean>('tokenSaver.historyCompaction', true);
+
+    const plannerBudget = classifyPlannerTask({
+      prompt: params.promptText,
+      isDebug: params.taskKind === 'debug',
+      mentionedFilesCount: params.mentionedFiles?.length ?? 0,
+      hasTerminalOutput: Boolean(params.terminalOutput),
+    });
+
+    let plannedContext = contextSnapshot;
+    let activeHeaderLines: string | undefined;
+    let omittedCandidatePaths: string[] | undefined;
+
+    if (useContextPlanner && rootPath) {
+      const activeText = targetDocText ?? '';
+      const candidateFiles: Array<{ path: string; content: string }> = [
+        ...(contextSnapshot.mentionedFiles ?? []),
+      ];
+      const seenPaths = new Set(candidateFiles.map((f) => f.path));
+      for (const rel of contextSnapshot.workspaceFiles.slice(0, 35)) {
+        if (seenPaths.has(rel)) {
+          continue;
+        }
+        try {
+          const safe = resolveSafeWorkspacePath(rootPath, rel);
+          if (!safe) continue;
+          const raw = await vscode.workspace.fs.readFile(vscode.Uri.file(safe));
+          const text = Buffer.from(raw).toString('utf8');
+          if (!text.includes('\u0000')) {
+            candidateFiles.push({ path: rel, content: text.slice(0, 6000) });
+            seenPaths.add(rel);
+          }
+        } catch {
+          // Skip unreadable files cleanly
+        }
+      }
+
+      const selected = selectContextByRelevance({
+        prompt: params.promptText,
+        activeFilePath: contextSnapshot.activeFilePath,
+        activeFileContent: activeText,
+        cursorLineZeroBased: cursorLine ?? 0,
+        openTabs: contextSnapshot.openTabs,
+        files: candidateFiles,
+        explicitMentions: params.mentionedFiles ?? [],
+        plan: plannerBudget,
+      });
+
+      activeHeaderLines = selected.activeWindow.headerLines;
+      omittedCandidatePaths = selected.omittedCandidatePaths;
+      plannedContext = {
+        ...contextSnapshot,
+        windowStartLine: selected.activeWindow.startLine,
+        windowEndLine: selected.activeWindow.endLine,
+        windowedCode: contextSnapshot.activeFilePath ? selected.activeWindow.text : undefined,
+        mentionedFiles: selected.includedFiles.map((f) => ({
+          path: f.path,
+          content: f.content,
+        })),
+      };
+    }
+
+    const naiveHistoryText = this.chatHistory
+      .toPromptHistory(20)
+      .map((m) => m.content)
+      .join('\n');
+    const fullActiveText = targetDocText ?? contextSnapshot.windowedCode ?? '';
+    const estBaselineAPromptTokens = Math.max(
+      1,
+      countTextTokensExact(fullActiveText + '\n' + naiveHistoryText + '\n' + params.promptText, params.model)
+        .tokens + 350,
+    );
+    const estBaselineBPromptTokens = Math.max(
+      1,
+      countTextTokensExact(
+        (contextSnapshot.windowedCode ?? '') +
+          '\n' +
+          (contextSnapshot.mentionedFiles ?? []).map((m) => m.content).join('\n') +
+          '\n' +
+          params.promptText,
+        params.model,
+      ).tokens + 300,
+    );
+
     const loopMessages = buildMessages({
       userPrompt: params.promptText,
-      context: contextSnapshot,
+      context: plannedContext,
       journalSummaryBlock,
       projectNotesBlock,
       terminalOutput: params.terminalOutput,
-      history: this.chatHistory.toPromptHistory(4),
-      expectEdit: params.taskKind !== 'explain' && params.taskKind !== 'commit',
+      history:
+        params.route === 'cloud' && useHistoryCompaction
+          ? this.historyCompactor.getHistoryMessages(this.chatHistory.toAllMessages())
+          : this.chatHistory.toPromptHistory(4),
+      preserveFullHistory: params.route === 'cloud' && useHistoryCompaction,
+      chatMode: this.chatMode,
+      expectEdit: this.chatMode !== 'ask' && params.taskKind !== 'explain' && params.taskKind !== 'commit',
+      editFormat: useOllamaJsonSchema ? 'json-schema' : 'search-replace',
       enableTools,
       includeActiveFile: params.includeActiveFile,
       includeSelection: params.includeSelection,
@@ -973,9 +1433,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       skipWorkspaceFiles: dedup.skipWorkspaceFiles,
       skipActiveFileContent: dedup.skipActiveFileContent,
       unchangedMentions: dedup.unchangedMentions,
+      omittedCandidatePaths,
+      activeHeaderLines,
+      truncateTerminalOutput: useToolOutputTruncation,
     });
 
-    const cfg = vscode.workspace.getConfiguration('code-y');
     const approxPromptChars = loopMessages.reduce((s, m) => s + m.content.length, 0);
     const budgets = selectInferenceBudgets({
       prompt: params.promptText,
@@ -984,6 +1446,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       configuredNumCtx: cfg.get<number>('performance.numCtx', 4096),
       configuredNumPredict: cfg.get<number>('performance.numPredict', 1024),
     });
+
+    if (params.route === 'cloud' && useOutputControl) {
+      budgets.numPredict = plannerBudget.maxOutputTokens;
+    }
 
     const activeModel =
       params.route === 'local'
@@ -998,6 +1464,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     if (params.route === 'local') {
       if (
+        !usingLlamaServer &&
         cfg.get<boolean>('models.singleLoadedOnly', true) &&
         this.lastLoadedLocalModel &&
         this.lastLoadedLocalModel !== activeModel
@@ -1015,20 +1482,48 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     const provider: ComputeProvider =
-      params.route === 'local' ? this.ollamaProvider : this.cloudProvider;
+      params.route === 'local'
+        ? usingLlamaServer
+          ? this.llamaServerProvider!
+          : this.ollamaProvider
+        : this.cloudProvider;
 
     const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const abort = new AbortController();
     this.activeAbort = abort;
 
     const alwaysAllowKey = `code-y.alwaysAllowEdits.${workspaceKey}`;
+    const redactionTable = new Map<string, string>();
+    const redactOutbound =
+      this.readGlobalOrDefault<boolean>('privacy.redactOutboundSecrets', true) ||
+      !this.confirmedRedactionDisable;
+    const isAgentMode = this.chatMode === 'agent';
+    const agentCheckpoint =
+      isAgentMode && rootPath && this.storageDir
+        ? new AgentCheckpointManager(rootPath, this.storageDir, messageId)
+        : undefined;
+    const agentBudget = isAgentMode
+      ? new AgentRunBudget(
+          {
+            maxSteps: this.readGlobalOrDefault<number>('agent.maxSteps', 12),
+            maxTokensPerRun: this.readGlobalOrDefault<number>('agent.maxTokensPerRun', 50000),
+            maxMinutesPerRun: this.readGlobalOrDefault<number>('agent.maxMinutesPerRun', 5),
+            maxCostUsdPerRun: this.readGlobalOrDefault<number>('agent.maxCostUsdPerRun', 0.25),
+          },
+          params.route,
+          activeModel,
+        )
+      : undefined;
+
     const toolExecutor = new ToolExecutor(
       this.auditLog,
       this.permissionLogView,
-      () => this.permissionMode,
-      () => this.workspaceState.get<boolean>(alwaysAllowKey, false),
+      () => (vscode.workspace.isTrusted ? this.permissionMode : 'read-only'),
+      () => (vscode.workspace.isTrusted ? this.workspaceState.get<boolean>(alwaysAllowKey, false) : false),
       async (allow) => {
-        await this.workspaceState.update(alwaysAllowKey, allow);
+        if (vscode.workspace.isTrusted) {
+          await this.workspaceState.update(alwaysAllowKey, allow);
+        }
       },
       (req) =>
         new Promise<ApprovalDecision>((resolve) => {
@@ -1052,6 +1547,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         });
       },
       abort.signal,
+      redactionTable,
+      () => vscode.workspace.isTrusted,
+      this.storageDir ? [this.storageDir] : [],
+      agentCheckpoint,
     );
 
     this.postMessage({
@@ -1059,26 +1558,68 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       messageId,
       route: params.route,
       model: activeModel,
+      chatMode: this.chatMode,
       escalatedFrom: params.escalatedFrom,
     });
+    if (agentBudget) {
+      this.postMessage({
+        type: 'agentMeter',
+        messageId,
+        meterText: agentBudget.formatMeterText(),
+        snapshot: agentBudget.snapshot(),
+      });
+    }
 
     let fullReply = '';
     let firstTokenSeen = false;
     let totalPromptTokens = 0;
     let totalCompletionTokens = 0;
+    let totalCachedTokens = 0;
+    let totalEstimatedPromptTokens = 0;
+    let totalProviderReportedPromptTokens = 0;
+    let hasProviderReportedPrompt = false;
+    let expansionCalls = 0;
+    let expansionTokens = 0;
+    let pendingExpansionStep = false;
+    let didContinueTruncated = false;
     let totalLatencyMs = 0;
     let lastTps: number | undefined;
     const touchedFiles = new Set<string>();
-    let allowThink = params.route === 'local' ? cfg.get<boolean>('ollama.think', false) : false;
+    let sawDiagnosticRevert = false;
+    let diagnosticRevertDetail = '';
+    let allowThink =
+      params.route === 'local' && !useOllamaJsonSchema && !useLlamaGrammar
+        ? cfg.get<boolean>('ollama.think', false)
+        : false;
     let stepNumPredict = budgets.numPredict;
     let didDirectRetry = false;
-    const stepLimit = params.route === 'local' ? Math.min(4, MAX_AGENT_STEPS) : MAX_AGENT_STEPS;
+    let verifyRetries = 0;
+    let lastVerifySignature = '';
+    let stepCachedTokens = 0;
+    let stepHadProviderUsage = false;
+    const stepLimit = agentBudget
+      ? Math.max(1, agentBudget.snapshot().maxSteps + 3)
+      : params.route === 'local'
+        ? Math.min(4, MAX_AGENT_STEPS)
+        : MAX_AGENT_STEPS;
 
     try {
       for (let step = 1; step <= stepLimit; step++) {
         if (abort.signal.aborted) {
           break;
         }
+        if (agentBudget) {
+          const gate = agentBudget.checkCanStartStep();
+          if (!gate.allowed) {
+            const capNotice = `\n\n> ${gate.message}`;
+            fullReply += capNotice;
+            this.postMessage({ type: 'assistantDelta', messageId, text: capNotice });
+            this.postMessage({ type: 'stepLog', messageId, text: gate.message });
+            break;
+          }
+        }
+        stepCachedTokens = 0;
+        stepHadProviderUsage = false;
 
         let stepReply = '';
         let stepToolCalls: ToolCall[] = [];
@@ -1150,15 +1691,48 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
         };
 
-        const stepInputMessages = compactOlderToolResults(loopMessages, 2);
-        for await (const event of provider.stream(stepInputMessages, {
-          model: activeModel,
-          numCtx: budgets.numCtx,
-          numPredict: stepNumPredict,
-          think: params.route === 'local' ? allowThink : undefined,
-          tools: enableTools ? AGENT_TOOL_DEFINITIONS : undefined,
-          signal: abort.signal,
-        })) {
+        const rawStepInputMessages = compactOlderToolResults(loopMessages, 2);
+        const stepInputMessages =
+          params.route === 'cloud' && redactOutbound
+            ? rawStepInputMessages.map((m) => ({
+                ...m,
+                content: stripSecretsWithMap(m.content, redactionTable).redacted,
+              }))
+            : rawStepInputMessages;
+
+        const streamIterable = usingLlamaServer
+          ? this.llamaServerProvider!.stream(stepInputMessages, {
+              model: activeModel,
+              numCtx: budgets.numCtx,
+              numPredict: stepNumPredict,
+              temperature: useLlamaGrammar ? 0.2 : undefined,
+              grammar: useLlamaGrammar ? buildEditResponseGrammar() : undefined,
+              draftModelPath: appBool('llamaServer.speculativeDecoding', false)
+                ? appString('llamaServer.draftModelPath')
+                : '',
+              draftMax: appNumber('llamaServer.draftMax', 4),
+              signal: abort.signal,
+            })
+          : provider.stream(stepInputMessages, {
+              model: activeModel,
+              numCtx: budgets.numCtx,
+              numPredict: stepNumPredict,
+              temperature:
+                params.route === 'cloud' && useOutputControl
+                  ? 0
+                  : useOllamaJsonSchema
+                    ? 0.2
+                    : undefined,
+              format: useOllamaJsonSchema ? SEARCH_REPLACE_JSON_SCHEMA : undefined,
+              cacheKey:
+                params.route === 'cloud' && usePromptCacheParams
+                  ? `${workspaceKey}:${plannerBudget.taskClass}`
+                  : undefined,
+              think: params.route === 'local' ? allowThink : undefined,
+              tools: enableTools ? AGENT_TOOL_DEFINITIONS : undefined,
+              signal: abort.signal,
+            });
+        for await (const event of streamIterable) {
           if (event.type === 'loading') {
             this.postMessage({
               type: 'status',
@@ -1207,11 +1781,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             stepDoneReason = event.doneReason;
             const approxPrompt = Math.max(
               1,
-              Math.round(stepInputMessages.reduce((sum, m) => sum + m.content.length, 0) / 4),
+              countMessagesTokensExact(stepInputMessages, activeModel).tokens,
             );
-            totalPromptTokens += event.promptTokens ?? approxPrompt;
-            totalCompletionTokens +=
-              event.completionTokens ?? Math.max(1, Math.round(stepReply.length / 4));
+            const stepPromptTok = event.promptTokens ?? approxPrompt;
+            const stepCompTok =
+              event.completionTokens ?? Math.max(1, countTextTokensExact(stepReply, activeModel).tokens);
+            totalEstimatedPromptTokens += approxPrompt;
+            if (event.promptTokens !== undefined || event.completionTokens !== undefined) {
+              stepHadProviderUsage = true;
+            }
+            if (event.promptTokens !== undefined) {
+              hasProviderReportedPrompt = true;
+              totalProviderReportedPromptTokens += event.promptTokens;
+            }
+            totalPromptTokens += stepPromptTok;
+            totalCompletionTokens += stepCompTok;
+            stepCachedTokens = event.cachedTokens ?? 0;
+            totalCachedTokens += stepCachedTokens;
+            if (agentBudget) {
+              agentBudget.recordModelStep({
+                promptTokens: stepPromptTok,
+                completionTokens: stepCompTok,
+                cachedTokens: stepCachedTokens,
+                providerReported: stepHadProviderUsage,
+              });
+              this.postMessage({
+                type: 'agentMeter',
+                messageId,
+                meterText: agentBudget.formatMeterText(),
+                snapshot: agentBudget.snapshot(),
+              });
+            }
+            if (pendingExpansionStep) {
+              expansionTokens += stepPromptTok + stepCompTok;
+              pendingExpansionStep = false;
+            }
             totalLatencyMs += event.latencyMs ?? 0;
             lastTps = event.tokensPerSec ?? lastTps;
           } else if (event.type === 'error') {
@@ -1242,7 +1846,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           return;
         }
 
-        if (!stepDone) {
+        if (!stepDone || abort.signal.aborted) {
           break;
         }
 
@@ -1250,6 +1854,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (!usedNativeTools && enableTools) {
           const textParsed = parseTextToolCalls(stepReply);
           stepToolCalls = textParsed.calls;
+        }
+
+        if (isAgentMode) {
+          const planToolArgs = stepToolCalls
+            .filter((tc) => tc.name === 'update_plan')
+            .map((tc) => tc.arguments as { steps?: unknown });
+          const extractedPlan = extractPlanFromModelTurn({
+            modelReplyText: stepReply,
+            planToolArgs,
+          });
+          if (extractedPlan) {
+            this.postMessage({ type: 'agentPlan', messageId, steps: extractedPlan });
+          }
         }
 
         // If a reasoning model burned its token budget thinking without producing output or tools,
@@ -1274,17 +1891,43 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           continue;
         }
 
-        if (stepDoneReason === 'length' && stepToolCalls.length === 0) {
+        const completionCheck = inspectEditCompletion(stepReply, stepDoneReason);
+        if (
+          params.route === 'cloud' &&
+          useOutputControl &&
+          completionCheck.truncated &&
+          stepToolCalls.length === 0 &&
+          !didContinueTruncated &&
+          step < stepLimit
+        ) {
+          didContinueTruncated = true;
+          loopMessages.push(
+            { role: 'assistant', content: stepReply },
+            {
+              role: 'user',
+              content:
+                'Your previous edit output reached the token limit. Continue once and finish the incomplete SEARCH/REPLACE block concisely.',
+            },
+          );
+          continue;
+        }
+        if (completionCheck.truncated && stepToolCalls.length === 0) {
           const truncNotice =
             stepReply.trim().length === 0
               ? `\n\nModel stopped at the output token limit (${stepNumPredict}) while thinking. Switch to qwen2.5-coder, keep code-y.ollama.think off, or use a Cloud preset.`
-              : `\n\n> Output reached the ${stepNumPredict}-token limit. Ask to continue, or raise code-y.performance.numPredict.`;
+              : `\n\n> Edit output was incomplete or reached the ${stepNumPredict}-token limit. Ask to continue, or raise code-y.performance.numPredict.`;
           stepReply += truncNotice;
           fullReply += truncNotice;
           this.postMessage({ type: 'assistantDelta', messageId, text: truncNotice });
         }
 
         if (stepToolCalls.length > 0 && step < stepLimit) {
+          const EXPANSION_TOOLS = new Set(['read_file', 'list_files', 'search_text']);
+          const expansionCallsInStep = stepToolCalls.filter((tc) => EXPANSION_TOOLS.has(tc.name)).length;
+          if (expansionCallsInStep > 0) {
+            expansionCalls += expansionCallsInStep;
+            pendingExpansionStep = true;
+          }
           loopMessages.push(
             usedNativeTools
               ? {
@@ -1299,24 +1942,73 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               : { role: 'assistant', content: stepReply },
           );
 
-          const READ_ONLY_TOOLS = new Set(['read_file', 'list_files', 'search_text']);
+          const askUserAndPlanHandler = async (tc: ToolCall) => {
+            if (tc.name === 'update_plan') {
+              return { ok: true, output: 'Plan updated.', decision: 'auto' as const };
+            }
+            if (tc.name === 'ask_user') {
+              const question = String(tc.arguments.question ?? 'Please clarify how to proceed:').slice(0, 600);
+              const options = Array.isArray(tc.arguments.options)
+                ? tc.arguments.options.map((o) => String(o).slice(0, 80)).slice(0, 5)
+                : undefined;
+              const reqId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+              const answer = await new Promise<string | null>((resolve) => {
+                if (abort.signal.aborted) {
+                  resolve(null);
+                  return;
+                }
+                const onAbort = () => {
+                  this.pendingQuestions.delete(reqId);
+                  resolve(null);
+                };
+                abort.signal.addEventListener('abort', onAbort, { once: true });
+                this.pendingQuestions.set(reqId, (val) => {
+                  abort.signal.removeEventListener('abort', onAbort);
+                  resolve(val);
+                });
+                this.postMessage({
+                  type: 'agentQuestion',
+                  requestId: reqId,
+                  messageId,
+                  question,
+                  options,
+                });
+              });
+              if (answer === null) {
+                return { ok: false, output: 'User stopped or cancelled clarification.', decision: 'rejected' as const };
+              }
+              return { ok: true, output: `User answered: ${answer}`, decision: 'approved' as const };
+            }
+            return toolExecutor.execute(tc);
+          };
+
+          const READ_ONLY_TOOLS = new Set(['read_file', 'list_files', 'search_text', 'update_plan']);
           const allReadOnly = stepToolCalls.every((tc) => READ_ONLY_TOOLS.has(tc.name));
           const execResults = allReadOnly
-            ? await Promise.all(stepToolCalls.map((tc) => toolExecutor.execute(tc)))
+            ? await Promise.all(stepToolCalls.map((tc) => askUserAndPlanHandler(tc)))
             : await (async () => {
                 const seq = [];
                 for (const tc of stepToolCalls) {
-                  seq.push(await toolExecutor.execute(tc));
+                  if (abort.signal.aborted) break;
+                  seq.push(await askUserAndPlanHandler(tc));
                 }
                 return seq;
               })();
 
-          for (let i = 0; i < stepToolCalls.length; i++) {
+          if (abort.signal.aborted) {
+            break;
+          }
+
+          for (let i = 0; i < Math.min(stepToolCalls.length, execResults.length); i++) {
             const tc = stepToolCalls[i];
             const res = execResults[i];
             if (res.touchedFile) {
               touchedFiles.add(res.touchedFile);
               this.promptMemory.invalidateFile(res.touchedFile);
+            }
+            if (res.revertedForDiagnostics) {
+              sawDiagnosticRevert = true;
+              diagnosticRevertDetail = res.output;
             }
             const argPreview =
               typeof tc.arguments.path === 'string'
@@ -1351,6 +2043,93 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           continue;
         }
 
+        if (
+          isAgentMode &&
+          !abort.signal.aborted &&
+          (touchedFiles.size > 0 || agentCheckpoint?.hasMutations()) &&
+          step < stepLimit
+        ) {
+          const gate = agentBudget?.checkCanStartStep();
+          if (!gate || gate.allowed) {
+            const diagErrors: string[] = [];
+            for (const rel of touchedFiles) {
+              if (!rootPath) continue;
+              const safe = resolveSafeWorkspacePath(rootPath, rel);
+              if (safe) {
+                diagErrors.push(...readUriErrorMessages(vscode.Uri.file(safe)));
+              }
+            }
+
+            let testFailureOutput: string | undefined;
+            if (rootPath && vscode.workspace.isTrusted && this.permissionMode !== 'read-only') {
+              const detectedTest = await detectProjectTestCommand(rootPath);
+              if (detectedTest) {
+                const verifyCmdRes = await toolExecutor.execute({
+                  id: `verify_${Date.now()}`,
+                  name: 'run_command',
+                  arguments: { cmd: detectedTest.command },
+                });
+                this.postMessage({
+                  type: 'stepLog',
+                  messageId,
+                  text: `Verify (${detectedTest.command}) → ${verifyCmdRes.ok ? 'passed' : verifyCmdRes.decision}`,
+                });
+                if (!verifyCmdRes.ok && verifyCmdRes.decision !== 'rejected' && verifyCmdRes.decision !== 'blocked') {
+                  testFailureOutput = verifyCmdRes.output;
+                }
+              }
+            }
+
+            if (diagErrors.length > 0 || testFailureOutput) {
+              const failureSig = normalizeVerifyFailureSignature({
+                diagnosticErrors: diagErrors,
+                testFailureOutput,
+              });
+              if (lastVerifySignature && failureSig && failureSig === lastVerifySignature) {
+                const repeatMsg =
+                  '\n\n> Same verification failure repeated twice — stopping automatic retries. Reply with guidance or use Undo if needed.';
+                fullReply += repeatMsg;
+                this.postMessage({ type: 'assistantDelta', messageId, text: repeatMsg });
+                this.postMessage({
+                  type: 'stepLog',
+                  messageId,
+                  text: 'Verify stopped: repeated failure detected twice.',
+                });
+              } else if (verifyRetries < 2) {
+                verifyRetries++;
+                lastVerifySignature = failureSig;
+                const failSummary = [
+                  diagErrors.length > 0 ? `Diagnostics errors:\n${diagErrors.slice(0, 6).join('\n')}` : '',
+                  testFailureOutput
+                    ? `Test output:\n${truncateToolOutput(testFailureOutput, { maxChars: 3000 }).text}`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join('\n\n');
+                this.postMessage({
+                  type: 'stepLog',
+                  messageId,
+                  text: `Verify retry ${verifyRetries}/2 scheduled after failure.`,
+                });
+                loopMessages.push(
+                  { role: 'assistant', content: stepReply },
+                  {
+                    role: 'user',
+                    content: `Verification failed (attempt ${verifyRetries}/2). Fix these errors or call ask_user if blocked:\n${failSummary}`,
+                  },
+                );
+                continue;
+              }
+            } else if (touchedFiles.size > 0) {
+              this.postMessage({
+                type: 'stepLog',
+                messageId,
+                text: 'Verify passed (0 new diagnostics).',
+              });
+            }
+          }
+        }
+
         const tps = lastTps !== undefined ? `${lastTps} tok/s` : 'done';
         const memTag =
           dedup.stats.estimatedTokensSaved > 0
@@ -1358,16 +2137,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             : '';
         const speedHint =
           params.route === 'local' && lastTps !== undefined && lastTps < 12
-            ? ' · pull qwen2.5-coder:7b or use Cloud for 5-40x speed'
+            ? ` · pull ${DEFAULT_LOCAL_MODEL} or use Cloud`
             : '';
         const statusText = `${activeModel} · ${tps} · ${totalCompletionTokens} tokens${memTag}${speedHint}`;
 
-        const validation = validateLocalReply({
+        let validation = validateLocalReply({
           replyText: stepReply,
           taskKind: touchedFiles.size > 0 ? 'explain' : params.taskKind,
           documentText: targetDocText,
           cursorLine,
+          structuredJson: useOllamaJsonSchema,
         });
+
+        if (touchedFiles.size === 0 && sawDiagnosticRevert) {
+          validation = {
+            valid: false,
+            reason: 'syntax_error_after_apply',
+            detail: diagnosticRevertDetail || 'Edited code introduced new diagnostic error(s).',
+            parsed: validation.parsed,
+          };
+        }
 
         const willEscalate = Boolean(
           params.allowAutoEscalation &&
@@ -1381,6 +2170,38 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           model: activeModel,
           promptTokens: totalPromptTokens,
           completionTokens: totalCompletionTokens,
+          cachedTokens: params.route === 'cloud' ? totalCachedTokens : undefined,
+          estimatedPromptTokens:
+            params.route === 'cloud' && hasProviderReportedPrompt
+              ? totalEstimatedPromptTokens
+              : undefined,
+          providerReportedPromptTokens:
+            params.route === 'cloud' && hasProviderReportedPrompt
+              ? totalProviderReportedPromptTokens
+              : undefined,
+          estimateErrorPct:
+            params.route === 'cloud' && hasProviderReportedPrompt
+              ? computeEstimateErrorPct(
+                  totalEstimatedPromptTokens,
+                  totalProviderReportedPromptTokens,
+                )
+              : undefined,
+          baselineAPromptTokens: params.route === 'cloud' ? estBaselineAPromptTokens : undefined,
+          baselineACompletionTokens: params.route === 'cloud' ? totalCompletionTokens : undefined,
+          baselineBPromptTokens: params.route === 'cloud' ? estBaselineBPromptTokens : undefined,
+          baselineBCompletionTokens: params.route === 'cloud' ? totalCompletionTokens : undefined,
+          expansionCalls: params.route === 'cloud' ? expansionCalls : undefined,
+          expansionTokens: params.route === 'cloud' ? expansionTokens : undefined,
+          estimatedCostUsd:
+            params.route === 'cloud'
+              ? estimateCloudRequestCostUsd({
+                  model: activeModel,
+                  promptTokens: totalPromptTokens,
+                  cachedTokens: totalCachedTokens,
+                  completionTokens: totalCompletionTokens,
+                })
+              : 0,
+          technique: params.route === 'cloud' && tokenSaverEnabled ? 'stage-a' : 'baseline',
           latencyMs: totalLatencyMs,
           escalated: willEscalate,
           escalationReason: willEscalate ? validation.reason : undefined,
@@ -1436,6 +2257,108 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           cursorLine,
         );
 
+        const appliedAutoFiles: string[] = [];
+        if (vscode.workspace.isTrusted && this.permissionMode === 'auto-edit' && fileGroups.size > 0) {
+          let autoFailureReason: 'edit_mismatch' | 'syntax_error_after_apply' | undefined;
+          let autoFailureDetail = '';
+
+          for (const [groupPath, group] of fileGroups.entries()) {
+            if (rootPath) {
+              const safety = checkWorkspacePathSafety(rootPath, group.targetUri.fsPath, {
+                protectedRoots: this.storageDir ? [this.storageDir] : undefined,
+              });
+              if (!safety.safe || safety.sensitive) {
+                autoFailureReason = 'edit_mismatch';
+                autoFailureDetail = safety.reason ?? `Refused auto-edit on protected path ${groupPath}.`;
+                break;
+              }
+            }
+            if (agentCheckpoint) {
+              await agentCheckpoint.recordFileBeforeWrite(groupPath);
+            }
+            const targetDoc = await vscode.workspace.openTextDocument(group.targetUri);
+            const prepared = this.editEngine.prepareEdit(
+              targetDoc,
+              group.blocks,
+              group.cursorLine,
+              redactionTable,
+            );
+            if (!prepared.ok) {
+              autoFailureReason = 'edit_mismatch';
+              autoFailureDetail = prepared.error;
+              break;
+            }
+            const applyRes = await this.editEngine.applyPreviewDetailed(prepared.preview);
+            if (!applyRes.applied) {
+              if (applyRes.revertedForDiagnostics) {
+                autoFailureReason = 'syntax_error_after_apply';
+                autoFailureDetail =
+                  applyRes.newErrors?.slice(0, 3).join('; ') ||
+                  `Reverted auto-edit to ${groupPath} due to new diagnostic error(s).`;
+                break;
+              }
+              autoFailureReason = 'edit_mismatch';
+              autoFailureDetail = `VS Code could not apply auto-edit to ${groupPath}.`;
+              break;
+            }
+            appliedAutoFiles.push(groupPath);
+            this.promptMemory.invalidateFile(groupPath);
+          }
+
+          if (autoFailureReason) {
+            if (params.allowAutoEscalation && params.route === 'local') {
+              await this.recordTaskJournalEntry({
+                filesTouched: Array.from(fileGroups.keys()),
+                outcome: 'escalated',
+                route: params.route,
+                promptText: params.promptText,
+                replyText: '',
+              });
+              this.postMessage({
+                type: 'assistantDone',
+                messageId,
+                statusText: `${statusText} (reverted; escalating: ${autoFailureReason})`,
+              });
+              await this.tryEscalateToCloud(
+                params.promptText,
+                params.taskKind,
+                activeModel,
+                autoFailureReason,
+                autoFailureDetail,
+              );
+              return;
+            }
+            this.postMessage({
+              type: 'assistantDone',
+              messageId,
+              statusText: `${statusText} (auto-edit reverted: ${autoFailureDetail})`,
+            });
+            break;
+          }
+
+          await this.recordTaskJournalEntry({
+            filesTouched: appliedAutoFiles,
+            outcome: 'accepted',
+            route: params.route,
+            promptText: params.promptText,
+            replyText: stepReply,
+          });
+          const autoHasCp = Boolean(agentCheckpoint?.hasMutations());
+          if (autoHasCp && agentCheckpoint) {
+            this.checkpointsByRun.set(messageId, agentCheckpoint);
+          }
+          this.postMessage({
+            type: 'assistantDone',
+            messageId,
+            statusText: `${statusText} · auto-applied`,
+            saveNoteCandidate: detectDurableFactCandidate(params.promptText),
+            hasCheckpoint: autoHasCp,
+            undoDisclaimer: autoHasCp ? UNDO_SCOPE_DISCLAIMER : undefined,
+            externalWarnings: agentCheckpoint?.getExternalChangeWarnings(),
+          });
+          break;
+        }
+
         if (
           fileGroups.size > 0 ||
           validation.parsed.codeBlocks.length > 0 ||
@@ -1447,6 +2370,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             taskKind: params.taskKind,
             route: params.route,
             model: activeModel,
+            redactionTable: params.route === 'cloud' ? redactionTable : undefined,
           });
         }
 
@@ -1466,6 +2390,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
         const saveNoteCandidate = detectDurableFactCandidate(params.promptText);
 
+        const hasCheckpoint = Boolean(agentCheckpoint?.hasMutations());
+        if (hasCheckpoint && agentCheckpoint) {
+          this.checkpointsByRun.set(messageId, agentCheckpoint);
+        }
+
         this.postMessage({
           type: 'assistantDone',
           messageId,
@@ -1478,12 +2407,56 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               : undefined,
           proposedCommitMessage: proposedCommitMessage || undefined,
           saveNoteCandidate,
+          hasCheckpoint,
+          undoDisclaimer: hasCheckpoint ? UNDO_SCOPE_DISCLAIMER : undefined,
+          externalWarnings: agentCheckpoint?.getExternalChangeWarnings(),
         });
+        if (useHistoryCompaction && params.route === 'cloud' && !abort.signal.aborted) {
+          const rawOllamaUrl = this.readGlobalOrDefault<string>('ollama.baseUrl', 'http://localhost:11434');
+          const urlCheck = validateOllamaBaseUrl(rawOllamaUrl);
+          if (urlCheck.valid) {
+            const ollamaBaseUrl = urlCheck.url;
+            const compactionModel = this.lastLoadedLocalModel || this.selectedModel || DEFAULT_LOCAL_MODEL;
+            void this.historyCompactor.scheduleBackgroundCompaction({
+              allMessages: this.chatHistory.toAllMessages(),
+              routeMode: this.routeMode,
+              localProvider: this.ollamaProvider,
+              localModel: compactionModel,
+              hasWarmLocalModel: async () => {
+                if (!this.ollamaOnline) return false;
+                try {
+                  const res = await fetch(`${ollamaBaseUrl}/api/ps`, {
+                    signal: AbortSignal.timeout(1000),
+                  });
+                  if (!res.ok) return false;
+                  const data = (await res.json()) as { models?: unknown[] };
+                  return Array.isArray(data.models) && data.models.length > 0;
+                } catch {
+                  return false;
+                }
+              },
+            });
+          }
+        }
         break;
       }
     } finally {
       if (this.activeAbort === abort) {
         this.activeAbort = undefined;
+      }
+      if (abort.signal.aborted) {
+        const hasCheckpoint = Boolean(agentCheckpoint?.hasMutations());
+        if (hasCheckpoint && agentCheckpoint) {
+          this.checkpointsByRun.set(messageId, agentCheckpoint);
+        }
+        this.postMessage({
+          type: 'assistantDone',
+          messageId,
+          statusText: `${activeModel} · stopped`,
+          hasCheckpoint,
+          undoDisclaimer: hasCheckpoint ? UNDO_SCOPE_DISCLAIMER : undefined,
+          externalWarnings: agentCheckpoint?.getExternalChangeWarnings(),
+        });
       }
     }
   }
@@ -1500,11 +2473,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       let uri = fallbackUri;
       let label = fallbackUri ? vscode.workspace.asRelativePath(fallbackUri) : 'active-file';
 
-      if (block.filePath && rootPath) {
+      if (block.filePath) {
+        if (!rootPath) {
+          continue;
+        }
         const resolved = resolveSafeWorkspacePath(rootPath, block.filePath);
-        if (resolved) {
-          uri = vscode.Uri.file(resolved);
-          label = block.filePath;
+        if (!resolved) {
+          // Reject traversal / outside-workspace / sensitive File headers instead of falling back to active file
+          continue;
+        }
+        uri = vscode.Uri.file(resolved);
+        label = block.filePath;
+      } else if (uri && rootPath) {
+        const safety = checkWorkspacePathSafety(rootPath, uri.fsPath, {
+          protectedRoots: this.storageDir ? [this.storageDir] : undefined,
+        });
+        if (!safety.safe || safety.sensitive) {
+          continue;
         }
       }
 
@@ -1578,6 +2563,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       <textarea id="promptInput" rows="2" placeholder="Ask Code-Y to edit, explain, or build... (@ to mention files)" data-vscode-context='{"webviewSection":"input","preventDefaultContextMenuItems":false}'></textarea>
       <div class="composer-footer">
         <div class="composer-controls">
+          <select id="chatModeSelect" class="mini-select" title="Chat mode">
+            <option value="ask">Ask</option>
+            <option value="edit" selected>Edit</option>
+            <option value="agent">Agent (Beta)</option>
+          </select>
           <select id="routeSelect" class="mini-select" title="Routing mode">
             <option value="auto" selected>Auto</option>
             <option value="local">Local</option>
@@ -1585,8 +2575,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           </select>
           <select id="modelSelect" class="mini-select model-select" title="Local Ollama model"></select>
           <select id="cloudPresetSelect" class="mini-select" title="Cloud preset">
-            <option value="cerebras">Cerebras (Fast)</option>
-            <option value="groq">Groq (Fast)</option>
+            <option value="cerebras">Cerebras</option>
+            <option value="groq">Groq</option>
             <option value="openrouter" selected>OpenRouter</option>
             <option value="deepseek">DeepSeek</option>
             <option value="zai">Z.AI</option>
@@ -1619,10 +2609,5 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 }
 
 function getNonce(): string {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  let value = '';
-  for (let i = 0; i < 32; i++) {
-    value += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return value;
+  return crypto.randomBytes(16).toString('hex');
 }

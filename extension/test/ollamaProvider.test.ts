@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { OllamaProvider } from '../src/providers/ollamaProvider';
+import { APP_BYLINE, DEFAULT_LOCAL_MODEL } from '../src/brand';
 
 test('OllamaProvider lists models and computes tokens/sec from eval_count and eval_duration', async () => {
   const originalFetch = globalThis.fetch;
@@ -149,6 +150,53 @@ test('OllamaProvider forwards think=false, falls back cleanly on 400, and expose
     const done = events.find((e) => e.type === 'done');
     assert.ok(done && done.type === 'done');
     assert.equal(done.doneReason, 'length');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('OllamaProvider.pullModel reports download progress percentages and throws on error chunk', async () => {
+  assert.equal(APP_BYLINE, 'By Rathee Clan');
+  assert.equal(DEFAULT_LOCAL_MODEL, 'qwen2.5-coder:7b');
+
+  const originalFetch = globalThis.fetch;
+  try {
+    const encoder = new TextEncoder();
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"status":"pulling manifest"}\n'));
+          controller.enqueue(encoder.encode('{"status":"downloading","completed":50,"total":100}\n'));
+          controller.enqueue(encoder.encode('{"status":"success"}\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as typeof fetch;
+
+    const provider = new OllamaProvider(() => ({
+      baseUrl: 'http://localhost:11434',
+      keepAlive: '5m',
+      numCtx: 4096,
+      numPredict: 1024,
+    }));
+
+    const updates: Array<{ status: string; percent?: number }> = [];
+    await provider.pullModel('qwen2.5-coder:7b', (u) => updates.push(u));
+    assert.equal(updates.some((u) => u.percent === 50), true);
+    assert.equal(updates[updates.length - 1].status, 'success');
+
+    globalThis.fetch = (async () => {
+      const errStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"error":"pull model manifest: file does not exist"}\n'));
+          controller.close();
+        },
+      });
+      return new Response(errStream, { status: 200 });
+    }) as typeof fetch;
+
+    await assert.rejects(() => provider.pullModel('missing:tag'), /does not exist/);
   } finally {
     globalThis.fetch = originalFetch;
   }
