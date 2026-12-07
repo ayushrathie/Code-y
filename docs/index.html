@@ -562,7 +562,7 @@
           </ol>
           <div id="unsignedNote" class="unsigned-note">
             <p style="margin-bottom: 8px;">
-              <strong>If you downloaded <code>Code-Y.dmg</code> in a browser:</strong> macOS Gatekeeper shows <em>&ldquo;Apple could not verify Code-Y.app is free of malware&rdquo;</em> because this open-source build is not notarized with a paid Apple Developer account yet. After dragging <code>Code-Y.app</code> to <code>Applications</code>, clear quarantine once:
+              <strong>If you downloaded <code>Code-Y.dmg</code> in a browser:</strong> macOS Gatekeeper may show <em>&ldquo;Apple could not verify Code-Y.app is free of malware&rdquo;</em> or <em>&ldquo;The application Code-Y can&rsquo;t be opened&rdquo;</em> because this open-source build is not notarized with a paid Apple Developer account yet. After dragging <code>Code-Y.app</code> to <code>Applications</code>, clear quarantine once:
             </p>
             <div class="cmd-box" style="margin-bottom: 8px;">
               <pre><code id="unquarantineCmd">xattr -cr /Applications/Code-Y.app &amp;&amp; open -a Code-Y</code></pre>
@@ -651,7 +651,7 @@
         <h2 id="faq-heading">FAQ</h2>
         <div class="faq-list">
           <details>
-            <summary>Why does macOS say Apple could not verify Code-Y.app is free of malware?</summary>
+            <summary>Why does macOS say Code-Y can&rsquo;t be opened or could not verify it is free of malware?</summary>
             <p>Browser downloads from open-source releases without paid Apple Developer notarization trigger macOS Gatekeeper quarantine. Verify the <code>Code-Y.dmg</code> SHA-256 above, then run <code>xattr -cr /Applications/Code-Y.app &amp;&amp; open -a Code-Y</code> (or install via <code>curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app</code>, or choose <strong>Open Anyway</strong> in <strong>System Settings &gt; Privacy &amp; Security</strong>).</p>
           </details>
           <details>
