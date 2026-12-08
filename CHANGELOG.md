@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1] - 2026-12-09
+
+### Fixed
+- Prevented `Agent (Beta)` mode from falling back to `SEARCH_REPLACE_JSON_SCHEMA` when tools are disabled.
+- Excluded suggestion, inspection, and review questions (`suggest`, `check out`, `recommend`, `audit`) from forced edit-schema mode.
+- Floored Agent mode `numPredict` to the configured `performance.numPredict` limit so local models do not truncate mid-tool-call.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

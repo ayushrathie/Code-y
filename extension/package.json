@@ -2,7 +2,7 @@
   "name": "code-y",
   "displayName": "Code-Y",
   "description": "Local-first AI coding assistant for Apple Silicon Macs using Ollama for local tasks and your own API key for harder tasks.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "code-y",
   "author": {
     "name": "Rathee Clan"

@@ -1308,6 +1308,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     const isDirectLocalEdit =
       params.route === 'local' &&
+      this.chatMode !== 'agent' &&
       !enableTools &&
       Boolean(targetDocText) &&
       params.taskKind !== 'new_file' &&

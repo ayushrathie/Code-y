@@ -9,7 +9,10 @@ export function isEditIntentRequest(taskKind: TaskKind, prompt: string): boolean
   if (taskKind === 'explain' || taskKind === 'commit') {
     return false;
   }
-  if (/^\s*(explain|summarize|describe|review|what\s+does|why\s+does|how\s+does)\b/i.test(prompt)) {
+  if (
+    /^\s*(explain|summarize|describe|review|what\s+does|why\s+does|how\s+does)\b/i.test(prompt) ||
+    /\b(suggest|recommend|advise|check\s+out|inspect|audit|what\s+(can|should)\s+we)\b/i.test(prompt)
+  ) {
     return false;
   }
   return taskKind === 'edit' || taskKind === 'new_file' || taskKind === 'debug';
