@@ -18,10 +18,14 @@ export interface ReplyValidationResult {
   parsed: ParsedResponse;
 }
 
-const NON_EDIT_PATTERNS = [
-  /^\s*(explain|what does|why does|how does|summarize|describe|review)\b/i,
-  /\b(explain this|explain the|commit message)\b/i,
-];
+const EXPLICIT_EDIT_VERB_RE =
+  /\b(add|fix|change|update|edit|modify|refactor|replace|remove|delete|rename|create|implement|write|insert|wrap|convert|migrate|apply|build|make)\b/i;
+
+const ADVISORY_ONLY_RE =
+  /\b(explain this|explain the|commit message|suggest|recommend|advise|audit|what\s+(?:can|should)\s+(?:we|i))\b/i;
+
+const NON_EDIT_LEAD_RE =
+  /^\s*(explain|what\s+(?:does|is|are|can|should)|why\s+(?:does|is|are)|how\s+(?:does|do|is|are|can)|summarize|describe|review|inspect|audit|check\s+out|compare|find|where\s+is|list|tell\s+me|show\s+me)\b/i;
 
 const NEW_FILE_PATTERNS = [
   /\b(create|new|generate)\s+(a\s+)?(new\s+)?file\b/i,
@@ -37,7 +41,14 @@ export function classifyTaskKind(prompt: string, isDebug = false): TaskKind {
   if (NEW_FILE_PATTERNS.some((re) => re.test(prompt))) {
     return 'new_file';
   }
-  if (NON_EDIT_PATTERNS.some((re) => re.test(prompt))) {
+  const hasExplicitEdit = EXPLICIT_EDIT_VERB_RE.test(prompt);
+  if (ADVISORY_ONLY_RE.test(prompt)) {
+    return 'explain';
+  }
+  if (NON_EDIT_LEAD_RE.test(prompt) && !hasExplicitEdit) {
+    return 'explain';
+  }
+  if (prompt.trim().endsWith('?') && !hasExplicitEdit) {
     return 'explain';
   }
   return 'edit';

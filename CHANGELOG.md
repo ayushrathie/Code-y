@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.3] - 2026-12-10
+
+### Fixed
+- Prevented Ollama cold model load and multi-kilotoken prompt prefill from hitting the 15s connect timeout (`OllamaProvider` now waits up to `firstTokenTimeoutMs` for HTTP response headers while keeping fast `ECONNREFUSED` detection and honoring explicit `connectTimeoutMs` overrides).
+- Stopped Agent mode from reading placeholder `src/index.ts` or calling `ask_user` before read-only `read_file`, `list_files`, and `search_text` calls.
+- Allocated Agent `numCtx` upfront (`6144–8192`) to avoid mid-run KV-cache reallocations and tightened `read_file` chunk sizing (`120` lines / `5,000` chars with continuation hints) and `run_command` timeout (`45s`).
+- Improved `classifyTaskKind` for inspection/advisory prompts (`check out`, `suggest`, `audit`, questions without edit verbs), added natural-language workspace file matching without requiring `@`, and cleaned up JSON-schema Edit streaming display.
+- Added safe unregistered-setting fallback in `updateGlobalConfig` so switching modes never throws `Unable to write to User Settings because code-y.chat.mode is not a registered configuration`.
+
 ## [0.2.2] - 2026-12-10
 
 ### Fixed

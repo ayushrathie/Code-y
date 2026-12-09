@@ -78,7 +78,7 @@ Respond ONLY with valid JSON matching this schema:
 {"edits":[{"filePath":"optional/relative/path","search":"exact existing lines","replace":"replacement lines"}],"noChangeReason":"optional reason when no change is needed"}
 
 Rules:
-- Every "search" string MUST copy exact complete line(s) from the file above (never bare type names or partial fragments like "string").
+- Every "search" string MUST copy exact complete line(s) verbatim from the file above (include 1-3 surrounding lines if needed so the match is unique; never bare fragments).
 - Use "edits": [] with "noChangeReason" only if no edit is needed.
 - Output raw JSON only without markdown fences.
 `.trim();
@@ -138,7 +138,7 @@ export function buildMessages(input: PromptBuildInput): ChatMessage[] {
 
   if (chatMode === 'agent') {
     systemParts.push(
-      'Agent (Beta) rules: First create a short step checklist using update_plan (or a PLAN: list). When blocked, missing requirements, or if a user rejects a step, call ask_user instead of guessing. Verify your edits cleanly before finishing.',
+      'Agent rules: Use only real paths visible in Workspace files, Open tabs, list_files, or search_text — never invent placeholder paths. Run read_file, list_files, and search_text freely without calling ask_user. For read-only questions (review, check out, explain, suggest, audit), inspect the relevant file(s) and give a clear, grounded answer without editing files. For edit tasks, start with a short update_plan checklist, make focused edits, and verify cleanly. Call ask_user only when requirements are genuinely ambiguous after inspecting.',
     );
   }
 

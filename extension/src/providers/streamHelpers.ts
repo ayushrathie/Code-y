@@ -44,7 +44,12 @@ export async function fetchWithTimeout(
     return await fn(controller.signal);
   } catch (err) {
     if (timedOut && !externalSignal?.aborted) {
-      throw new StreamTimeoutError(`Request timed out after ${Math.round(timeoutMs / 1000)}s waiting to connect.`);
+      const secs = Math.max(1, Math.round(timeoutMs / 1000));
+      const detail =
+        timeoutMs >= 30_000
+          ? 'waiting for model load/response.'
+          : 'waiting to connect.';
+      throw new StreamTimeoutError(`Request timed out after ${secs}s ${detail}`);
     }
     throw err;
   } finally {

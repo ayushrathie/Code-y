@@ -157,9 +157,11 @@ export class OllamaProvider implements ComputeProvider {
 
     yield { type: 'loading', model: opts.model };
 
-    const connectTimeoutMs = opts.connectTimeoutMs ?? 15_000;
-    const firstTokenTimeoutMs = opts.firstTokenTimeoutMs ?? 90_000;
-    const idleTimeoutMs = opts.idleTimeoutMs ?? 30_000;
+    const firstTokenTimeoutMs = opts.firstTokenTimeoutMs ?? 120_000;
+    const idleTimeoutMs = opts.idleTimeoutMs ?? 45_000;
+    // Ollama holds HTTP response headers until model load + prompt prefill finish,
+    // so header-wait must cover firstTokenTimeoutMs unless an explicit connectTimeoutMs is passed.
+    const headerWaitTimeoutMs = opts.connectTimeoutMs ?? firstTokenTimeoutMs;
 
     const sendChatRequest = (includeTools: boolean, includeThink: boolean) => {
       const payload: Record<string, unknown> = {
@@ -194,7 +196,7 @@ export class OllamaProvider implements ComputeProvider {
             signal,
             body: JSON.stringify(payload),
           }),
-        connectTimeoutMs,
+        headerWaitTimeoutMs,
         opts.signal,
       );
     };

@@ -5,7 +5,8 @@ import Module = require('node:module');
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
-import { validateLocalReply } from '../src/router/validator';
+import { classifyTaskKind, validateLocalReply } from '../src/router/validator';
+import { OllamaProvider } from '../src/providers/ollamaProvider';
 
 interface HarnessContext {
   chatViewProvider: {
@@ -29,6 +30,7 @@ function createHarness(params: {
   connectTimeoutMs?: number;
   firstTokenTimeoutMs?: number;
   idleTimeoutMs?: number;
+  throwOnConfigUpdate?: boolean;
 }): HarnessContext {
   const settings = new Map<string, unknown>([
     ['ollama.baseUrl', params.ollamaBaseUrl],
@@ -82,6 +84,9 @@ function createHarness(params: {
             ? { globalValue: settings.get(k), defaultValue: settings.get(k) }
             : { defaultValue: undefined },
         update: async (k: string, v: unknown) => {
+          if (params.throwOnConfigUpdate) {
+            throw new Error(`Unable to write to User Settings because code-y.${k} is not a registered configuration.`);
+          }
           settings.set(k, v);
         },
       }),
@@ -707,4 +712,104 @@ test('Structured reply validator filters no-op search===replace and falls back c
   });
   assert.equal(malformedJsonFallback.valid, true);
   assert.equal(malformedJsonFallback.parsed.editBlocks.length, 1);
+});
+
+test('Task classifier handles inspection/check-out prompts as explain while keeping real edits', () => {
+  assert.equal(classifyTaskKind('check out the file and the code for the web page'), 'explain');
+  assert.equal(classifyTaskKind('check out page.js and suggest what we can upgrade?'), 'explain');
+  assert.equal(classifyTaskKind('where is the auth handler defined?'), 'explain');
+  assert.equal(classifyTaskKind('edit page.js to add code-y after nautcam'), 'edit');
+  assert.equal(classifyTaskKind('fix the failing test in auth.ts'), 'edit');
+});
+
+test('OllamaProvider waits for slow model load/prefill headers when connectTimeoutMs is omitted', async () => {
+  const encoder = new TextEncoder();
+  const server = startMockOllamaFetch(async (_body, _idx, signal) => {
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(resolve, 75);
+      signal?.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(t);
+          const err = new Error('The operation was aborted.');
+          err.name = 'AbortError';
+          reject(err);
+        },
+        { once: true },
+      );
+    });
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(encoder.encode('{"message":{"content":"Ready after prefill"},"done":true}\n'));
+          c.close();
+        },
+      }),
+      { status: 200 },
+    );
+  });
+
+  try {
+    const provider = new OllamaProvider(() => ({
+      baseUrl: server.url,
+      keepAlive: '5m',
+      numCtx: 4096,
+      numPredict: 256,
+    }));
+    const chunks: string[] = [];
+    let gotDone = false;
+    for await (const ev of provider.stream([{ role: 'user', content: 'hi' }], {
+      model: 'qwen2.5-coder:7b',
+      firstTokenTimeoutMs: 500,
+      idleTimeoutMs: 500,
+    })) {
+      if (ev.type === 'delta') chunks.push(ev.text);
+      if (ev.type === 'done') gotDone = true;
+    }
+    assert.equal(gotDone, true);
+    assert.equal(chunks.join(''), 'Ready after prefill');
+  } finally {
+    await server.close();
+  }
+});
+
+test('Unregistered config errors do not trigger error toast and implicit file matcher finds web page safely', async () => {
+  const server = startMockOllamaFetch(async () => new Response('{}', { status: 200 }));
+  const tmp = makeTmpWorkspace();
+  const h = createHarness({
+    ollamaBaseUrl: server.url,
+    wsDir: tmp.wsDir,
+    storageDir: tmp.storageDir,
+    throwOnConfigUpdate: true,
+  });
+
+  try {
+    await h.sendMessage({ type: 'ready' });
+    const startIdx = h.posted.length;
+    await h.sendMessage({ type: 'selectChatMode', chatMode: 'agent' });
+    await h.sendMessage({ type: 'selectRoute', routeMode: 'cloud' });
+    const slice = h.posted.slice(startIdx);
+    const errors = slice.filter((m) => m.type === 'status' && m.state === 'error');
+    assert.equal(errors.length, 0);
+
+    const { resolveImplicitMentionedPaths } = require('../src/ui/chatViewProvider');
+    const resolved = resolveImplicitMentionedPaths(
+      'check out the file and the code for the web page',
+      ['.env', 'README.md', 'docs/index.html', 'extension/src/extension.ts'],
+      [],
+      'extension/src/extension.ts',
+    );
+    assert.deepEqual(resolved, ['docs/index.html']);
+
+    const noSecrets = resolveImplicitMentionedPaths(
+      'check .env file',
+      ['.env', 'docs/index.html'],
+      [],
+    );
+    assert.deepEqual(noSecrets, []);
+  } finally {
+    h.dispose();
+    await server.close();
+    tmp.cleanup();
+  }
 });

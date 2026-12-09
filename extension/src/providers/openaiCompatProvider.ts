@@ -209,9 +209,9 @@ export class OpenAICompatProvider implements ComputeProvider {
       return payload;
     };
 
-    const connectTimeoutMs = opts.connectTimeoutMs ?? 15_000;
-    const firstTokenTimeoutMs = opts.firstTokenTimeoutMs ?? 60_000;
-    const idleTimeoutMs = opts.idleTimeoutMs ?? 30_000;
+    const connectTimeoutMs = opts.connectTimeoutMs ?? 30_000;
+    const firstTokenTimeoutMs = opts.firstTokenTimeoutMs ?? 90_000;
+    const idleTimeoutMs = opts.idleTimeoutMs ?? 45_000;
 
     const sendRequest = (includeCacheParam: boolean, includeStreamOpts: boolean): Promise<Response> =>
       fetchWithTimeout(

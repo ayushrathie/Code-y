@@ -88,10 +88,75 @@ import { confirmAndCommit } from '../actions/gitActions';
 import { PermissionAuditLog } from '../tools/auditLog';
 import {
   checkWorkspacePathSafety,
+  isSensitiveRelativePath,
   PermissionMode,
 } from '../tools/permissions';
 import { ApprovalDecision, ToolExecutor } from '../tools/toolExecutor';
 import { AGENT_TOOL_DEFINITIONS, MAX_AGENT_STEPS, parseTextToolCalls } from '../tools/toolProtocol';
+
+const WEB_PAGE_HINT_RE = /\b(web\s*page|landing\s*page|webpage|homepage|website)\b/i;
+const WEB_PAGE_CANDIDATES = [
+  'docs/index.html',
+  'index.html',
+  'src/app/page.tsx',
+  'src/app/page.jsx',
+  'src/app/page.js',
+  'app/page.tsx',
+  'app/page.js',
+  'pages/index.tsx',
+  'pages/index.js',
+];
+
+/**
+ * Matches workspace files referenced in natural language (or web-page synonyms) without requiring `@file`,
+ * while always excluding sensitive deny-listed paths.
+ */
+export function resolveImplicitMentionedPaths(
+  promptText: string,
+  workspaceFiles: string[],
+  existingMentions: string[] = [],
+  activeFilePath?: string,
+): string[] {
+  const already = new Set([...existingMentions, ...(activeFilePath ? [activeFilePath] : [])]);
+  const lowerPrompt = promptText.toLowerCase();
+  const matches: string[] = [];
+
+  const addIfSafe = (rel: string) => {
+    if (matches.length >= 2 || already.has(rel) || isSensitiveRelativePath(rel)) {
+      return;
+    }
+    already.add(rel);
+    matches.push(rel);
+  };
+
+  for (const rel of workspaceFiles) {
+    if (matches.length >= 2) break;
+    const base = path.posix.basename(rel);
+    if (
+      (rel.includes('/') && lowerPrompt.includes(rel.toLowerCase())) ||
+      (base.includes('.') && base.length >= 4 && new RegExp(`\\b${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(promptText))
+    ) {
+      addIfSafe(rel);
+    }
+  }
+
+  if (matches.length === 0 && WEB_PAGE_HINT_RE.test(promptText)) {
+    for (const candidate of WEB_PAGE_CANDIDATES) {
+      if (workspaceFiles.includes(candidate)) {
+        addIfSafe(candidate);
+        break;
+      }
+    }
+    if (matches.length === 0) {
+      const anyHtml = workspaceFiles.find((f) => /\.html?$/i.test(f));
+      if (anyHtml) {
+        addIfSafe(anyHtml);
+      }
+    }
+  }
+
+  return matches;
+}
 
 interface FileEditGroup {
   filePath: string;
@@ -173,6 +238,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readGlobalOrDefault<T>(key: string, fallback: T): T {
     const inspected = vscode.workspace.getConfiguration('code-y').inspect<T>(key);
     return inspected?.globalValue ?? inspected?.defaultValue ?? fallback;
+  }
+
+  private async updateGlobalConfig(key: string, value: unknown): Promise<void> {
+    const cfg = vscode.workspace.getConfiguration('code-y');
+    const inspected = cfg.inspect(key);
+    if (!inspected || inspected.defaultValue === undefined) {
+      this.debugLog('config.skipUnregistered', { key });
+      return;
+    }
+    try {
+      await cfg.update(key, value, vscode.ConfigurationTarget.Global);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/not a registered configuration/i.test(msg)) {
+        this.debugLog('config.unregistered', { key });
+        return;
+      }
+      throw err;
+    }
   }
 
   private cancelActiveRun(): void {
@@ -343,9 +427,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'selectModel': {
           const model = String(msg.model ?? '');
           this.selectedModel = model;
-          await vscode.workspace
-            .getConfiguration('code-y')
-            .update('ollama.model', model, vscode.ConfigurationTarget.Global);
+          await this.updateGlobalConfig('ollama.model', model);
           this.maybeWarmLocalModel(model);
           break;
         }
@@ -360,9 +442,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           const route = msg.routeMode;
           if (route === 'auto' || route === 'local' || route === 'cloud') {
             this.routeMode = route;
-            await vscode.workspace
-              .getConfiguration('code-y')
-              .update('routing.mode', route, vscode.ConfigurationTarget.Global);
+            await this.updateGlobalConfig('routing.mode', route);
           }
           break;
         }
@@ -370,9 +450,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           const cm = msg.chatMode;
           if (cm === 'ask' || cm === 'edit' || cm === 'agent') {
             this.chatMode = cm;
-            await vscode.workspace
-              .getConfiguration('code-y')
-              .update('chat.mode', cm, vscode.ConfigurationTarget.Global);
+            await this.updateGlobalConfig('chat.mode', cm);
           }
           break;
         }
@@ -390,18 +468,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
           if (mode === 'read-only' || mode === 'ask' || mode === 'auto-edit') {
             this.permissionMode = mode;
-            await vscode.workspace
-              .getConfiguration('code-y')
-              .update('permissions.mode', mode, vscode.ConfigurationTarget.Global);
+            await this.updateGlobalConfig('permissions.mode', mode);
           }
           break;
         }
         case 'selectCloudPreset': {
           const preset = String(msg.preset ?? '');
           if (['custom', 'openrouter', 'groq', 'cerebras', 'deepseek', 'zai'].includes(preset)) {
-            await vscode.workspace
-              .getConfiguration('code-y')
-              .update('cloud.preset', preset, vscode.ConfigurationTarget.Global);
+            await this.updateGlobalConfig('cloud.preset', preset);
             this.postMessage({
               type: 'status',
               state: 'idle',
@@ -414,9 +488,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           const order: PrivacyLevel[] = ['local-only', 'ask-before-cloud', 'allow-cloud'];
           const current = this.getPrivacyLevel();
           const next = order[(order.indexOf(current) + 1) % order.length];
-          await vscode.workspace
-            .getConfiguration('code-y')
-            .update('privacy.level', next, vscode.ConfigurationTarget.Global);
+          await this.updateGlobalConfig('privacy.level', next);
           this.postMessage({ type: 'privacyLevel', privacyLevel: next });
           break;
         }
@@ -1211,6 +1283,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const privacyLevel = this.getPrivacyLevel();
     const hasCloudKey = await this.secretStore.hasCloudApiKey();
     const contextSnapshot = await gatherEditorContext(opts?.mentionedFiles ?? []);
+    const implicitMentions = resolveImplicitMentionedPaths(
+      promptText,
+      contextSnapshot.workspaceFiles,
+      opts?.mentionedFiles ?? [],
+      contextSnapshot.activeFilePath,
+    );
+    const effectiveMentionedFiles = [...(opts?.mentionedFiles ?? []), ...implicitMentions];
     const taskKind =
       this.chatMode === 'ask' ? 'explain' : classifyTaskKind(promptText, opts?.isDebug);
 
@@ -1315,7 +1394,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       includeActiveFile: opts?.includeActiveFile,
       includeSelection: opts?.includeSelection,
       includeOpenTabs: opts?.includeOpenTabs,
-      mentionedFiles: opts?.mentionedFiles,
+      mentionedFiles: effectiveMentionedFiles,
     });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1631,6 +1710,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       budgets.numPredict = plannerBudget.maxOutputTokens;
     } else if (this.chatMode === 'agent') {
       budgets.numPredict = Math.max(budgets.numPredict, cfg.get<number>('performance.numPredict', 1024));
+      // Allocate steady Agent context budget upfront so Ollama does not reallocate KV cache mid-run.
+      budgets.numCtx = Math.min(8192, Math.max(budgets.numCtx, cfg.get<number>('performance.numCtx', 4096), 6144));
     }
 
     activeModel =

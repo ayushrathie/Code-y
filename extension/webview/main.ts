@@ -1060,6 +1060,12 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
             answer: val,
           });
         };
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            sendReply.click();
+          }
+        });
         row.append(input, sendReply);
         box.appendChild(row);
         card.appendChild(box);
@@ -1082,7 +1088,11 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
         const next = (messageRawText.get(msg.messageId) ?? '') + msg.text;
         messageRawText.set(msg.messageId, next);
         const visibleText = next.replace(/```tool\s*\n[\s\S]*?(?:```|$)/gi, '').trim();
-        renderMarkdownInto(body, visibleText);
+        if (visibleText.startsWith('{') && (/^\{\s*"edits"\s*:/.test(visibleText) || visibleText.length < 24)) {
+          renderMarkdownInto(body, '_Drafting edits..._');
+        } else {
+          renderMarkdownInto(body, visibleText);
+        }
 
         // Live visual cue when model begins streaming an edit block
         if (next.includes('<<<<<<< SEARCH') && !next.includes('>>>>>>> REPLACE')) {
@@ -1195,6 +1205,24 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
       finalizeThoughtBox(msg.messageId);
 
       const card = messageContainers.get(msg.messageId);
+      const rawFinal = (messageRawText.get(msg.messageId) ?? '').trim();
+      const bodyEl = messageBodies.get(msg.messageId);
+      if (bodyEl && rawFinal.startsWith('{') && /"edits"\s*:/.test(rawFinal)) {
+        try {
+          const parsedJson = JSON.parse(rawFinal) as { edits?: unknown[]; noChangeReason?: string };
+          if (msg.fileEdits && msg.fileEdits.length > 0) {
+            const totalEdits = msg.fileEdits.reduce((sum, fe) => sum + fe.blockCount, 0);
+            renderMarkdownInto(
+              bodyEl,
+              `Prepared **${totalEdits} edit${totalEdits === 1 ? '' : 's'}** across ${msg.fileEdits.length} file${msg.fileEdits.length === 1 ? '' : 's'}. Review diff or apply below.`,
+            );
+          } else if (parsedJson.noChangeReason) {
+            renderMarkdownInto(bodyEl, String(parsedJson.noChangeReason));
+          }
+        } catch {
+          // Leave raw text rendered if incomplete JSON
+        }
+      }
       if (card) {
         if (msg.fileEdits && msg.fileEdits.length > 0) {
           const editList = document.createElement('div');

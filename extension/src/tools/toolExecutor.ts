@@ -21,11 +21,11 @@ import {
   ToolKind,
 } from './permissions';
 
-const MAX_READ_LINES = 150;
-const MAX_READ_CHARS = 8_000;
+const MAX_READ_LINES = 120;
+const MAX_READ_CHARS = 5_000;
 const GENERATED_FILE_RE = /(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|output\.css|.*\.min\.(?:js|css)|dist\/.+)$/i;
 const MAX_COMMAND_OUTPUT_CHARS = 8_000;
-const COMMAND_TIMEOUT_MS = 15_000;
+const COMMAND_TIMEOUT_MS = 45_000;
 
 export type ApprovalDecision = 'approve' | 'always_workspace' | 'reject';
 
@@ -303,21 +303,31 @@ export class ToolExecutor {
       const requestedEnd = Number(args.endLine) || start + defaultSpan - 1;
       const end = Math.min(lines.length, Math.max(start, requestedEnd), start + defaultSpan - 1);
       void revealFileReadInEditor(vscode.Uri.file(resolvedPath), start, end);
-      const slice = lines
+      const rawSlice = lines
         .slice(start - 1, end)
         .map((line, i) => `${start + i}: ${line}`)
-        .join('\n')
-        .slice(0, MAX_READ_CHARS);
+        .join('\n');
+      const charTruncated = rawSlice.length > MAX_READ_CHARS;
+      const slice = charTruncated ? rawSlice.slice(0, MAX_READ_CHARS) : rawSlice;
       const note =
         isGenerated && !args.startLine && lines.length > 30
           ? `\n... (truncated generated/minified asset; specify startLine/endLine if needed)`
-          : '';
+          : end < lines.length || charTruncated
+            ? `\n... (Lines ${start}-${end} of ${lines.length}. Pass startLine=${end + 1} to read more.)`
+            : '';
 
       return {
         ok: true,
         output: `Lines ${start}-${end} of ${lines.length}:\n${slice}${note}`,
       };
     } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        return {
+          ok: false,
+          output: `File not found: ${relPath}. Use paths from Workspace files or call list_files/search_text instead (do not ask the user).`,
+        };
+      }
       return {
         ok: false,
         output: `Failed to read file: ${err instanceof Error ? err.message : String(err)}`,
