@@ -6,13 +6,17 @@ A local-first AI coding assistant for **VS Code** (`^1.85.0`, macOS / Windows / 
 
 ## Install VS Code Extension (macOS, Windows, Linux)
 
-Use Code-Y inside **VS Code** (`^1.85.0`), **VSCodium**, or **Antigravity** on macOS, Windows, or Linux (Cloud BYOK works on any machine; local Ollama `7B` recommends `16 GB+` RAM, or `3B` on `8 GB+`):
+Install directly from **[VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=code-y.code-y)** or **[Open VSX Registry](https://open-vsx.org/extension/code-y/code-y)** (for VS Code `^1.85.0`, VSCodium, Cursor, Windsurf, or Antigravity; Cloud BYOK works on any machine, local Ollama `7B` recommends `16 GB+` RAM or `3B` on `8 GB+`):
 
-- **macOS / Linux:**
+- **VS Code CLI (macOS / Windows / Linux):**
+  ```bash
+  code --install-extension code-y.code-y
+  ```
+- **Extension + Ollama Setup Script (macOS / Linux):**
   ```bash
   curl -fsSL https://codey.ratheefamily.com/install.sh | bash
   ```
-- **Windows / Manual `.vsix`:** Download `code-y.vsix` from [GitHub Releases](https://github.com/ayushrathie/Code-y/releases/latest), verify its SHA-256 (`code-y.vsix.sha256`), and install via `code --install-extension code-y.vsix` (or **Extensions** -> `...` -> **Install from VSIX...**).
+- **Manual `.vsix`:** Download `code-y.vsix` from [GitHub Releases](https://github.com/ayushrathie/Code-y/releases/latest), verify its SHA-256 (`code-y.vsix.sha256`), and install via `code --install-extension code-y.vsix` (or **Extensions** -> `...` -> **Install from VSIX...**).
 
 ## Install for Mac (Primary — No Gatekeeper Quarantine)
 

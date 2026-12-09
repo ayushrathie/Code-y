@@ -631,21 +631,25 @@
       <section aria-labelledby="vscode-heading">
         <h2 id="vscode-heading">Use in VS Code (macOS, Windows, Linux)</h2>
         <div class="card">
-          <p style="margin-bottom: 10px;">
-            Install the cross-platform <code>code-y.vsix</code> extension in VS Code (<code>^1.85.0</code>), VSCodium, or Antigravity. Use your own API key on any machine, or run local Ollama (<code>7B</code> on 16 GB+ RAM, <code>3B</code> on 8 GB+).
+          <p style="margin-bottom: 12px;">
+            Install <strong>Code-Y</strong> from the official registries for VS Code (<code>^1.85.0</code>), VSCodium, Cursor, Windsurf, or Antigravity. Use your own API key on any machine, or run local Ollama (<code>7B</code> on 16 GB+ RAM, <code>3B</code> on 8 GB+).
           </p>
+          <div class="download-actions">
+            <a class="btn-primary" href="https://marketplace.visualstudio.com/items?itemName=code-y.code-y" target="_blank" rel="noopener noreferrer">VS Code Marketplace</a>
+            <a class="btn-secondary" href="https://open-vsx.org/extension/code-y/code-y" target="_blank" rel="noopener noreferrer" style="padding: 10px 16px; font-size: 14px; text-decoration: none;">Open VSX Registry</a>
+          </div>
+          <div class="cmd-box">
+            <pre><code id="vsixCliCmd">code --install-extension code-y.code-y</code></pre>
+            <button class="btn-secondary" type="button" data-copy-target="vsixCliCmd" aria-label="Copy VS Code CLI install command">Copy</button>
+          </div>
           <div class="cmd-box">
             <pre><code id="installCmd">curl -fsSL https://codey.ratheefamily.com/install.sh | bash</code></pre>
-            <button class="btn-secondary" type="button" data-copy-target="installCmd" aria-label="Copy VS Code extension install command">Copy</button>
-          </div>
-          <div class="cmd-box">
-            <pre><code id="vsixCliCmd">code --install-extension code-y.vsix</code></pre>
-            <button class="btn-secondary" type="button" data-copy-target="vsixCliCmd" aria-label="Copy cross-platform VSIX CLI install command">Copy</button>
+            <button class="btn-secondary" type="button" data-copy-target="installCmd" aria-label="Copy VS Code extension plus Ollama setup script">Copy</button>
           </div>
           <ul>
-            <li>Verifies <code>code-y.vsix</code> SHA-256 and installs automatically on macOS or Linux</li>
-            <li>On Windows, download <a href="https://github.com/ayushrathie/Code-y/releases/latest/download/code-y.vsix" rel="noopener noreferrer"><code>code-y.vsix</code></a> from Releases and run <code>code --install-extension code-y.vsix</code></li>
-            <li>Sets up Ollama without <code>sudo</code> (or skip local models and use Cloud BYOK)</li>
+            <li><strong>One-command install:</strong> <code>code --install-extension code-y.code-y</code> works across Windows, macOS, and Linux</li>
+            <li><strong>Full local setup (macOS / Linux):</strong> the <code>install.sh</code> script also installs Ollama without <code>sudo</code> and verifies <code>code-y.vsix</code> SHA-256</li>
+            <li><strong>Manual <code>.vsix</code>:</strong> download <a href="https://github.com/ayushrathie/Code-y/releases/latest/download/code-y.vsix" rel="noopener noreferrer"><code>code-y.vsix</code></a> from Releases</li>
           </ul>
           <p class="script-note">
             Read before running:
@@ -688,6 +692,8 @@
     <footer>
       <span>Code-Y — By Rathee Clan</span>
       <div class="footer-links">
+        <a href="https://marketplace.visualstudio.com/items?itemName=code-y.code-y" target="_blank" rel="noopener noreferrer">VS Marketplace</a>
+        <a href="https://open-vsx.org/extension/code-y/code-y" target="_blank" rel="noopener noreferrer">Open VSX</a>
         <a href="https://github.com/ayushrathie/Code-y" target="_blank" rel="noopener noreferrer">Repository</a>
         <a href="https://github.com/ayushrathie/Code-y/releases" target="_blank" rel="noopener noreferrer">Releases</a>
         <a href="https://github.com/ayushrathie/Code-y/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
