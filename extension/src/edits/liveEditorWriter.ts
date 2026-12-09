@@ -75,10 +75,34 @@ export async function applyWithLiveVisualization(params: {
     return okDelete;
   }
 
-  // Step 1: Replace the target range with first batch, then stream remaining lines visibly.
   const linesToStream = replacementLines;
-  const batchSize = linesToStream.length > 30 ? 3 : 1;
-  const stepDelayMs = linesToStream.length > 30 ? 22 : 35;
+  // For edits larger than 25 lines, apply in a single atomic replace + highlight flash
+  // so multi-call editor.edit loops never stall or race with user focus.
+  if (linesToStream.length > 25) {
+    const fullText = linesToStream.join(lineEnding) + trailingNewline;
+    try {
+      const okAtomic = await editor.edit(
+        (eb) => {
+          eb.replace(new vscode.Range(targetStartPos, targetEndPos), fullText);
+        },
+        { undoStopBefore: true, undoStopAfter: true },
+      );
+      if (!okAtomic) {
+        return false;
+      }
+      const endHighlight = Math.max(clampedStart, clampedStart + linesToStream.length - 1);
+      editor.setDecorations(editedLineDecoration, [new vscode.Range(clampedStart, 0, endHighlight, 0)]);
+      setTimeout(() => {
+        editor.setDecorations(editedLineDecoration, []);
+      }, 1800);
+      return true;
+    } finally {
+      editor.setDecorations(activeLineDecoration, []);
+    }
+  }
+
+  const batchSize = linesToStream.length > 10 ? 3 : 1;
+  const stepDelayMs = linesToStream.length > 10 ? 18 : 24;
 
   const firstBatch = linesToStream.slice(0, batchSize).join(lineEnding) + trailingNewline;
   const okInit = await editor.edit(
@@ -98,32 +122,41 @@ export async function applyWithLiveVisualization(params: {
   editor.setDecorations(editedLineDecoration, [new vscode.Range(clampedStart, 0, highlightEnd(), 0)]);
 
   // Subsequent batches continue inside the same undo group
-  while (writtenLines < linesToStream.length) {
-    if (signal?.aborted) {
-      break;
+  try {
+    while (writtenLines < linesToStream.length) {
+      if (signal?.aborted) {
+        break;
+      }
+      await sleep(stepDelayMs);
+      const nextEnd = Math.min(linesToStream.length, writtenLines + batchSize);
+      const chunkText = lineEnding + linesToStream.slice(writtenLines, nextEnd).join(lineEnding);
+      const insertLine = clampedStart + writtenLines - 1;
+      if (insertLine >= editor.document.lineCount) {
+        break;
+      }
+      const insertCol = editor.document.lineAt(insertLine).text.length;
+      const isLast = nextEnd >= linesToStream.length;
+
+      const stepOk = await editor.edit(
+        (eb) => {
+          eb.insert(new vscode.Position(insertLine, insertCol), chunkText);
+        },
+        { undoStopBefore: false, undoStopAfter: isLast },
+      );
+      if (!stepOk) {
+        break;
+      }
+
+      writtenLines = nextEnd;
+      const curLine = highlightEnd();
+      editor.revealRange(new vscode.Range(curLine, 0, curLine, 0), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+      editor.setDecorations(activeLineDecoration, [new vscode.Range(curLine, 0, curLine, 0)]);
+      editor.setDecorations(editedLineDecoration, [new vscode.Range(clampedStart, 0, curLine, 0)]);
     }
-    await sleep(stepDelayMs);
-    const nextEnd = Math.min(linesToStream.length, writtenLines + batchSize);
-    const chunkText = lineEnding + linesToStream.slice(writtenLines, nextEnd).join(lineEnding);
-    const insertLine = clampedStart + writtenLines - 1;
-    const insertCol = editor.document.lineAt(insertLine).text.length;
-    const isLast = nextEnd >= linesToStream.length;
-
-    await editor.edit(
-      (eb) => {
-        eb.insert(new vscode.Position(insertLine, insertCol), chunkText);
-      },
-      { undoStopBefore: false, undoStopAfter: isLast },
-    );
-
-    writtenLines = nextEnd;
-    const curLine = highlightEnd();
-    editor.revealRange(new vscode.Range(curLine, 0, curLine, 0), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
-    editor.setDecorations(activeLineDecoration, [new vscode.Range(curLine, 0, curLine, 0)]);
-    editor.setDecorations(editedLineDecoration, [new vscode.Range(clampedStart, 0, curLine, 0)]);
+  } finally {
+    editor.setDecorations(activeLineDecoration, []);
   }
 
-  editor.setDecorations(activeLineDecoration, []);
   const endHighlight = Math.max(clampedStart, clampedStart + linesToStream.length - 1);
   editor.setDecorations(editedLineDecoration, [new vscode.Range(clampedStart, 0, endHighlight, 0)]);
   setTimeout(() => {

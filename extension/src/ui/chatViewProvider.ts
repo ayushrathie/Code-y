@@ -1710,8 +1710,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       budgets.numPredict = plannerBudget.maxOutputTokens;
     } else if (this.chatMode === 'agent') {
       budgets.numPredict = Math.max(budgets.numPredict, cfg.get<number>('performance.numPredict', 1024));
-      // Allocate steady Agent context budget upfront so Ollama does not reallocate KV cache or compact mid-run.
-      budgets.numCtx = Math.min(12288, Math.max(budgets.numCtx, cfg.get<number>('performance.numCtx', 4096), 8192));
+      // Keep steady 6144 Agent context budget by default (unless user sets higher numCtx)
+      // so 16 GB Macs preserve KV cache without pushing Ollama into memory swap.
+      const configuredCtx = cfg.get<number>('performance.numCtx', 4096);
+      budgets.numCtx = Math.min(8192, Math.max(budgets.numCtx, configuredCtx, 6144));
     }
 
     activeModel =
@@ -1906,6 +1908,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         stepCachedTokens = 0;
         stepHadProviderUsage = false;
+        if (agentBudget && step > 1) {
+          const snap = agentBudget.snapshot();
+          this.postMessage({
+            type: 'status',
+            state: 'running',
+            text: `Agent step ${step}/${snap.maxSteps} on ${activeModel}...`,
+          });
+          this.postMessage({
+            type: 'agentMeter',
+            messageId,
+            meterText: `Step ${step}/${snap.maxSteps} · Thinking... · ${snap.totalTokens.toLocaleString()} tok`,
+            snapshot: snap,
+          });
+        }
 
         let stepReply = '';
         let stepToolCalls: ToolCall[] = [];
@@ -2481,7 +2497,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             }
 
             let testFailureOutput: string | undefined;
-            if (rootPath && vscode.workspace.isTrusted && this.permissionMode !== 'read-only') {
+            const hasCodeMutation = Array.from(touchedFiles).some(
+              (f) => !/\.(?:html?|css|md|txt|svg|png|jpg|jpeg|gif|webp|ico)$/i.test(f),
+            );
+            if (hasCodeMutation && rootPath && vscode.workspace.isTrusted && this.permissionMode !== 'read-only') {
               const detectedTest = await detectProjectTestCommand(rootPath);
               if (detectedTest) {
                 const verifyCmdRes = await toolExecutor.execute({
@@ -2750,6 +2769,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             break;
           }
 
+          for (const appliedPath of appliedAutoFiles) {
+            this.postMessage({
+              type: 'activity',
+              messageId,
+              activity: {
+                id: `auto_${appliedPath}`,
+                tool: 'edit_file',
+                label: 'Applied edit',
+                target: appliedPath,
+                status: 'done',
+                detail: 'auto-edit',
+              },
+            });
+          }
           await this.recordTaskJournalEntry({
             filesTouched: appliedAutoFiles,
             outcome: 'accepted',

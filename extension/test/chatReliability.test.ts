@@ -110,11 +110,31 @@ function createHarness(params: {
       createTextEditorDecorationType: () => ({ dispose: () => {} }),
       onDidChangeActiveTextEditor: () => ({ dispose: () => {} }),
       onDidChangeTextEditorSelection: () => ({ dispose: () => {} }),
+      showTextDocument: async (doc: { fileName: string }) => ({
+        document: doc,
+        revealRange: () => {},
+        setDecorations: () => {},
+        edit: async (cb: (eb: { replace: (r: unknown, s: string) => void; insert: (p: unknown, s: string) => void; delete: (r: unknown) => void }) => void) => {
+          let replaced = '';
+          cb({
+            replace: (_r: unknown, s: string) => { replaced = s; },
+            insert: () => {},
+            delete: () => {},
+          });
+          if (replaced) {
+            fs.writeFileSync(doc.fileName, replaced);
+          }
+          return true;
+        },
+      }),
       showInformationMessage: async () => undefined,
       showWarningMessage: async () => undefined,
       showErrorMessage: async () => undefined,
     },
-    languages: { getDiagnostics: () => [] },
+    languages: {
+      getDiagnostics: () => [],
+      onDidChangeDiagnostics: () => ({ dispose: () => {} }),
+    },
     Uri: {
       file: (fp: string) => ({ fsPath: fp, scheme: 'file', toString: () => `file://${fp}` }),
       joinPath: (base: { fsPath: string }, ...segs: string[]) => ({
@@ -150,7 +170,7 @@ function createHarness(params: {
     },
     OverviewRulerLane: { Right: 4 },
     ViewColumn: { One: 1 },
-    TextEditorRevealType: { InCenter: 1 },
+    TextEditorRevealType: { InCenter: 1, InCenterIfOutsideViewport: 2 },
     EndOfLine: { LF: 1, CRLF: 2 },
     ConfigurationTarget: { Global: 1 },
     DiagnosticSeverity: { Error: 0 },
@@ -860,6 +880,55 @@ test('Agent mode preserves prior tool outputs inside numCtx and deduplicates ide
     if (capturedBodies[4]) {
       assert.equal(capturedBodies[4].messages[2].content, capturedBodies[1].messages[2].content);
     }
+  } finally {
+    h.dispose();
+    await server.close();
+    tmp.cleanup();
+  }
+});
+
+test('Agent mode editing HTML skips package.json npm test prompt, emits Step 2 progress, and completes cleanly', async () => {
+  const encoder = new TextEncoder();
+  const server = startMockOllamaFetch((_body, idx) => {
+    const content =
+      idx === 1
+        ? '```tool\n{"name":"edit_file","arguments":{"path":"docs/index.html","search":"<footer>Code-Y</footer>","replace":"<footer>Code-Y · Updated</footer>"}}\n```'
+        : 'Updated docs/index.html footer cleanly.';
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(encoder.encode(`${JSON.stringify({ message: { content }, done: true })}\n`));
+          c.close();
+        },
+      }),
+      { status: 200 },
+    );
+  });
+
+  const tmp = makeTmpWorkspace();
+  fs.mkdirSync(path.join(tmp.wsDir, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(tmp.wsDir, 'docs', 'index.html'), '<html><body><footer>Code-Y</footer></body></html>\n');
+  fs.writeFileSync(path.join(tmp.wsDir, 'package.json'), JSON.stringify({ name: 'web-test', scripts: { test: 'node -e "process.exit(0)"' } }));
+
+  const h = createHarness({
+    ollamaBaseUrl: server.url,
+    wsDir: tmp.wsDir,
+    storageDir: tmp.storageDir,
+    chatMode: 'agent',
+    permissionMode: 'auto-edit',
+    approvalTimeoutMs: 50,
+  });
+
+  try {
+    await h.sendMessage({ type: 'ready' });
+    const startIdx = h.posted.length;
+    await h.sendMessage({ type: 'send', text: 'update docs/index.html footer', chatMode: 'agent', routeMode: 'local' });
+    const slice = h.posted.slice(startIdx);
+    assert.equal(slice.some((m) => m.type === 'approvalRequest'), false, 'Should not stall on npm test approval for .html-only edits');
+    assert.ok(slice.some((m) => m.type === 'agentMeter' && String(m.meterText).includes('Step 2/')), 'Should emit Step 2 progress meter');
+    const terminals = slice.filter((m) => m.type === 'assistantDone' || m.type === 'assistantError');
+    assert.equal(terminals.length, 1);
+    assert.equal(terminals[0].type, 'assistantDone');
   } finally {
     h.dispose();
     await server.close();

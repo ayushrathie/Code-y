@@ -21,8 +21,8 @@ import {
   ToolKind,
 } from './permissions';
 
-const MAX_READ_LINES = 220;
-const MAX_READ_CHARS = 9_000;
+const MAX_READ_LINES = 160;
+const MAX_READ_CHARS = 6_500;
 const GENERATED_FILE_RE = /(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|output\.css|.*\.min\.(?:js|css)|dist\/.+)$/i;
 const MAX_COMMAND_OUTPUT_CHARS = 8_000;
 const COMMAND_TIMEOUT_MS = 45_000;

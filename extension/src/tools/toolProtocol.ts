@@ -151,12 +151,11 @@ export const AGENT_TOOL_DEFINITIONS: ToolDefinition[] = [
 ];
 
 export const TEXT_TOOL_PROTOCOL_FOOTER = `
-When using tools via text, emit one fenced \`\`\`tool JSON block per call using only real paths from Workspace files, list_files, or search_text:
+If calling a tool via text, emit one \`\`\`tool JSON block with real paths from Workspace files/list_files/search_text:
 \`\`\`tool
-{"name": "read_file", "arguments": {"path": "<relative/path>", "startLine": 1, "endLine": 120}}
+{"name": "read_file", "arguments": {"path": "<relative/path>", "startLine": 1, "endLine": 160}}
 \`\`\`
-Tools: read_file(path, startLine?, endLine?), list_files(glob?), search_text(query), edit_file(path, search, replace), create_file(path, content), create_folder(path), run_command(cmd), update_plan(steps), ask_user(question, options?).
-Explore read-only files directly without calling ask_user. When done, reply clearly in plain Markdown.
+Tools: read_file, list_files, search_text, edit_file, create_file, create_folder, run_command, update_plan, ask_user. Never ask_user for read-only calls; reply clearly in Markdown when done.
 `.trim();
 
 const KNOWN_TOOL_NAMES = new Set([

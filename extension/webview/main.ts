@@ -1222,6 +1222,24 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
         } catch {
           // Leave raw text rendered if incomplete JSON
         }
+      } else if (bodyEl && rawFinal.includes('<<<<<<< SEARCH') && rawFinal.includes('>>>>>>> REPLACE')) {
+        const pretty = rawFinal.replace(
+          /<<<<<<< SEARCH\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>> REPLACE/g,
+          (_m, searchPart: string, replacePart: string) => {
+            const minus = searchPart
+              .split(/\r?\n/)
+              .map((l) => `- ${l}`)
+              .join('\n');
+            const plus = replacePart
+              .split(/\r?\n/)
+              .map((l) => `+ ${l}`)
+              .join('\n');
+            return `\`\`\`diff\n${minus}\n${plus}\n\`\`\``;
+          },
+        );
+        renderMarkdownInto(bodyEl, pretty);
+      } else if (bodyEl && !rawFinal && (!msg.fileEdits || msg.fileEdits.length === 0)) {
+        renderMarkdownInto(bodyEl, msg.statusText ? `_${msg.statusText}_` : '_Done._');
       }
       if (card) {
         if (msg.fileEdits && msg.fileEdits.length > 0) {

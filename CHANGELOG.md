@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.5] - 2026-12-10
+
+### Fixed
+- Fixed Agent mode appearing frozen after editing a file: emit immediate `Step N/...` status & `agentMeter` updates when starting step 2+, skip `npm test` verification prompts when only static HTML/CSS/docs/assets were touched, and post visible `Applied edit` activity entries after `auto-edit`.
+- Hardened `applyWithLiveVisualization` to perform a single atomic replace for edits larger than 25 lines and always clear active editor decorations in `finally`.
+- Kept Agent `numCtx` capped at `6144` by default (instead of auto-bumping to `12288`) with `160`-line / `6,500`-char read chunks so 16 GB MacBook Airs avoid SSD swap slowdowns.
+- Formatted `SEARCH/REPLACE` blocks into clean Markdown `diff` blocks in the chat view and prevented blank assistant cards when tool steps finish without extra prose.
+
 ## [0.2.4] - 2026-12-10
 
 ### Fixed
