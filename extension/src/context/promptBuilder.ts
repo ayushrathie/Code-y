@@ -151,7 +151,7 @@ export function buildMessages(input: PromptBuildInput): ChatMessage[] {
   ];
 
   if (history && history.length > 0) {
-    messages.push(...(preserveFullHistory ? history : history.slice(-4)));
+    messages.push(...(preserveFullHistory ? history : history.slice(-10)));
   }
 
   const userParts: string[] = [];

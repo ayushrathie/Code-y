@@ -8,10 +8,12 @@ export interface StoredChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  chatMode?: 'ask' | 'edit' | 'agent';
   route?: 'local' | 'cloud';
   model?: string;
   escalatedFrom?: string;
   statusText?: string;
+  outcomeNote?: string;
   timestamp: string;
 }
 
@@ -67,6 +69,32 @@ export class WorkspaceChatHistory {
     await this.save(workspaceKey);
   }
 
+  async truncateFrom(workspaceKey: string, messageId: string): Promise<StoredChatMessage | undefined> {
+    await this.load(workspaceKey);
+    const idx = this.messages.findIndex((m) => m.id === messageId);
+    if (idx < 0) {
+      return undefined;
+    }
+    const target = this.messages[idx];
+    this.messages = this.messages.slice(0, idx);
+    await this.save(workspaceKey);
+    return target;
+  }
+
+  async appendOutcomeNote(workspaceKey: string, messageId: string, note: string): Promise<void> {
+    await this.load(workspaceKey);
+    const msg = this.messages.find((m) => m.id === messageId);
+    if (!msg) {
+      return;
+    }
+    const cleanNote = stripSecrets(note).trim();
+    if (!cleanNote) {
+      return;
+    }
+    msg.outcomeNote = msg.outcomeNote ? `${msg.outcomeNote}; ${cleanNote}` : cleanNote;
+    await this.save(workspaceKey);
+  }
+
   async clear(workspaceKey: string): Promise<void> {
     this.messages = [];
     this.loadedForKey = workspaceKey;
@@ -88,17 +116,24 @@ export class WorkspaceChatHistory {
     }
   }
 
-  toPromptHistory(limit = 6): ChatMessage[] {
-    return this.messages.slice(-limit).map((m) => ({
+  toPromptHistory(limit = 10): ChatMessage[] {
+    return this.toPromptHistoryExcluding(undefined, limit);
+  }
+
+  toPromptHistoryExcluding(excludeId?: string, limit = 10): ChatMessage[] {
+    const filtered = this.messages.filter((m) => m.id !== excludeId && (m.text.trim().length > 0 || Boolean(m.outcomeNote)));
+    return filtered.slice(-limit).map((m) => ({
       role: m.role,
-      content: m.text,
+      content: m.outcomeNote ? `${m.text}\n[Result: ${m.outcomeNote}]` : m.text,
     }));
   }
 
-  toAllMessages(): ChatMessage[] {
-    return this.messages.map((m) => ({
-      role: m.role,
-      content: m.text,
-    }));
+  toAllMessages(excludeId?: string): ChatMessage[] {
+    return this.messages
+      .filter((m) => m.id !== excludeId)
+      .map((m) => ({
+        role: m.role,
+        content: m.outcomeNote ? `${m.text}\n[Result: ${m.outcomeNote}]` : m.text,
+      }));
   }
 }

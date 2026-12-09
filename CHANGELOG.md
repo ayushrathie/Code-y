@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.6] - 2026-12-10
+
+### Changed
+- Decluttered the Chat sidebar with a minimal 1-row topbar (`CODE-Y`, live runtime pill, `+`, `⚙`), segmented `Ask` / `Edit` / `Agent (Beta)` tabs, a 2-item composer footer (`Auto/Local/Cloud` pill + `>_` / `↑`), and a collapsible Quick Settings popover.
+- Upgraded the Home / macOS app (`Code-Y.app`) welcome tab into the Obsidian hero card with live Ollama reachability (`Ollama Active` / `Start Ollama`), interactive mode cards, and quick setup actions.
+
+### Added & Fixed
+- Added inline **Edit Prompt** (`Edit` -> `Save & Run` / `Cancel`) to rewind and re-run from any prior user prompt, plus `ArrowUp` recall in empty composer and starter chips in empty chat.
+- Fixed duplicate in-flight user prompt injection in `WorkspaceChatHistory` (`toPromptHistoryExcluding`) and expanded multi-turn continuity to the last 10 messages (5 turns) with persisted mode/status pills and `[Result: ...]` edit outcome memory.
+
 ## [0.2.5] - 2026-12-10
 
 ### Fixed

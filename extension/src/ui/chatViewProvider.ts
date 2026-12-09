@@ -562,6 +562,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
           break;
         }
+        case 'editPrompt': {
+          const targetId = String(msg.messageId ?? '').trim();
+          const newText = String(msg.text ?? '').trim();
+          const route = msg.routeMode;
+          if (route === 'auto' || route === 'local' || route === 'cloud') {
+            this.routeMode = route;
+          }
+          const cm = msg.chatMode;
+          if (cm === 'ask' || cm === 'edit' || cm === 'agent') {
+            this.chatMode = cm;
+          }
+          if (targetId && newText) {
+            if (this.activeAbort) {
+              this.cancelActiveRun();
+            }
+            const workspaceKey = this.getWorkspaceKey();
+            await this.chatHistory.truncateFrom(workspaceKey, targetId);
+            this.promptMemory.reset();
+            this.historyCompactor.reset();
+            this.postMessage({ type: 'rewindTo', messageId: targetId });
+            const mentioned = Array.isArray(msg.mentionedFiles)
+              ? msg.mentionedFiles.map(String)
+              : [];
+            const term = this.attachedTerminalOutput;
+            this.attachedTerminalOutput = undefined;
+            await this.handlePrompt(newText, {
+              userMarkedHard: Boolean(msg.hard),
+              includeActiveFile: msg.includeActiveFile !== false,
+              includeSelection: msg.includeSelection !== false,
+              includeOpenTabs: msg.includeOpenTabs !== false,
+              mentionedFiles: mentioned,
+              terminalOutput: term,
+            });
+          }
+          break;
+        }
         case 'stop': {
           this.cancelActiveRun();
           break;
@@ -1067,6 +1103,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     this.postMessage({ type: 'editOutcome', messageId, filePath, outcome: 'applied' });
     this.promptMemory.invalidateFile(filePath);
+    await this.chatHistory.appendOutcomeNote(this.getWorkspaceKey(), messageId, `Applied edit to ${filePath}`);
     await this.recordTaskJournalEntry({
       filesTouched: [filePath],
       outcome: 'accepted',
@@ -1212,12 +1249,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const messageId = `rename_${Date.now()}`;
     const summaryText = `Renamed \`${parsed.fromName}\` to \`${parsed.toName}\` across ${touchedPaths.length} file(s) using VS Code's rename provider (undoable with Cmd+Z).`;
 
-    this.postMessage({ type: 'userMessage', text: promptText });
+    const userMessageId = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    this.postMessage({ type: 'userMessage', messageId: userMessageId, text: promptText });
     this.postMessage({
       type: 'assistantStart',
       messageId,
       route: 'local',
       model: 'vscode-rename',
+      chatMode: this.chatMode,
     });
     this.postMessage({ type: 'assistantDelta', messageId, text: summaryText });
     this.postMessage({
@@ -1227,14 +1266,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
 
     await this.chatHistory.append(workspaceKey, {
-      id: `usr_${Date.now()}`,
+      id: userMessageId,
       role: 'user',
       text: promptText,
+      chatMode: this.chatMode,
     });
     await this.chatHistory.append(workspaceKey, {
       id: messageId,
       role: 'assistant',
       text: summaryText,
+      chatMode: this.chatMode,
       route: 'local',
       model: 'vscode-rename',
       statusText: 'VS Code Rename Provider',
@@ -1306,18 +1347,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
 
     if (decision.route === 'blocked') {
-      this.postMessage({ type: 'userMessage', text: promptText });
+      const blockedUserId = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      this.postMessage({ type: 'userMessage', messageId: blockedUserId, text: promptText });
       const errMsgId = `err_${Date.now()}`;
       this.postMessage({
         type: 'assistantStart',
         messageId: errMsgId,
         route: this.routeMode === 'cloud' ? 'cloud' : 'local',
         model: 'system',
+        chatMode: this.chatMode,
       });
       this.postMessage({
         type: 'assistantError',
         messageId: errMsgId,
-        text: `${decision.reason} Click "Start Ollama" above or click "Add Key" to use a cloud model.`,
+        text: `${decision.reason} Click "Start Ollama" or open Settings (⚙) to add a cloud API key.`,
         canRetry: true,
         promptText,
       });
@@ -1351,11 +1394,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       });
     }
 
-    this.postMessage({ type: 'userMessage', text: promptText });
+    const userMessageId = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    this.postMessage({ type: 'userMessage', messageId: userMessageId, text: promptText });
     await this.chatHistory.append(this.getWorkspaceKey(), {
-      id: `usr_${Date.now()}`,
+      id: userMessageId,
       role: 'user',
       text: promptText,
+      chatMode: this.chatMode,
     });
 
     const targetModel =
@@ -1371,6 +1416,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         messageId: errMsgId,
         route: decision.route,
         model: 'none',
+        chatMode: this.chatMode,
       });
       this.postMessage({
         type: 'assistantError',
@@ -1388,6 +1434,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       model: targetModel,
       promptText,
       taskKind,
+      userMessageId,
       terminalOutput: opts?.terminalOutput,
       escalatedFrom: decision.fallbackFromLocal ? 'ollama (offline)' : undefined,
       allowAutoEscalation: this.routeMode === 'auto' && decision.route === 'local',
@@ -1422,6 +1469,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     model: string;
     promptText: string;
     taskKind: TaskKind;
+    userMessageId?: string;
     terminalOutput?: string;
     escalatedFrom?: string;
     allowAutoEscalation: boolean;
@@ -1677,8 +1725,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       terminalOutput: params.terminalOutput,
       history:
         params.route === 'cloud' && useHistoryCompaction
-          ? this.historyCompactor.getHistoryMessages(this.chatHistory.toAllMessages())
-          : this.chatHistory.toPromptHistory(4),
+          ? this.historyCompactor.getHistoryMessages(this.chatHistory.toAllMessages(params.userMessageId))
+          : this.chatHistory.toPromptHistoryExcluding(params.userMessageId, 10),
       preserveFullHistory: params.route === 'cloud' && useHistoryCompaction,
       chatMode: this.chatMode,
       expectEdit: this.chatMode !== 'ask' && isEditIntentRequest(params.taskKind, params.promptText),
@@ -2682,6 +2730,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           id: messageId,
           role: 'assistant',
           text: stripToolCallBlocksForDisplay(fullReply),
+          chatMode: this.chatMode,
           route: params.route,
           model: activeModel,
           escalatedFrom: params.escalatedFrom,
@@ -2975,25 +3024,75 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 <body>
   <div class="topbar">
     <div class="header-bar">
-      <div class="header-actions">
+      <div class="brand-group">
         <span class="brand-dot" aria-hidden="true"></span>
-        <button id="ollamaCtrlBtn" class="pill-btn" type="button" title="Start or Stop local Ollama server">Ollama</button>
-        <button id="apiKeyBtn" class="pill-btn" type="button" title="Attach or update Cloud API Key">Add Key</button>
-        <button id="privacyBadge" class="pill-btn" type="button" title="Cycle privacy level">Ask</button>
-        <button id="refreshBtn" class="icon-only" type="button" title="Refresh local models" aria-label="Refresh local models">
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67"/><path d="M13.5 2.5v3h-3"/></svg>
-        </button>
-        <button id="dockRightBtn" class="icon-only" type="button" title="Move chat panel" aria-label="Move chat panel">
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M10 2.5v11"/></svg>
-        </button>
+        <span class="brand-name">CODE-Y</span>
+      </div>
+      <div class="header-right">
+        <button id="ollamaStatusPill" class="pill-btn status-pill" type="button" title="Toggle local Ollama or view connection">Local</button>
         <button id="clearBtn" class="icon-only" type="button" title="New chat" aria-label="New chat">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>
         </button>
+        <button id="settingsBtn" class="icon-only" type="button" title="Settings &amp; Models" aria-label="Settings">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M13.2 8a5.2 5.2 0 0 0-.08-.9l1.38-1.06-1.2-2.08-1.66.44a5.3 5.3 0 0 0-1.56-.9L9.8 1.8H7.4l-.28 1.7a5.3 5.3 0 0 0-1.56.9l-1.66-.44-1.2 2.08 1.38 1.06a5.2 5.2 0 0 0 0 1.8L2.7 9.96l1.2 2.08 1.66-.44c.48.38 1 .68 1.56.9l.28 1.7h2.4l.28-1.7c.56-.22 1.08-.52 1.56-.9l1.66.44 1.2-2.08-1.38-1.06c.05-.3.08-.6.08-.9z"/></svg>
+        </button>
       </div>
     </div>
-    <div class="status-bar-row">
-      <span id="statusLine" class="status-line idle">Ready</span>
-      <button id="pullModelBtn" class="pill-btn hidden" type="button" title="Pull a local Ollama model">Pull Model</button>
+    <div class="mode-strip" role="tablist" aria-label="Chat mode">
+      <button id="modeAskBtn" class="mode-tab" data-mode="ask" type="button">Ask</button>
+      <button id="modeEditBtn" class="mode-tab active" data-mode="edit" type="button">Edit</button>
+      <button id="modeAgentBtn" class="mode-tab" data-mode="agent" type="button">Agent (Beta)</button>
+    </div>
+    <div id="settingsPopover" class="settings-popover hidden">
+      <div class="settings-grid">
+        <div class="setting-row">
+          <span class="setting-label">Route</span>
+          <select id="routeSelect" class="mini-select" title="Routing mode">
+            <option value="auto" selected>Auto</option>
+            <option value="local">Local</option>
+            <option value="cloud">Cloud</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <span class="setting-label">Local model</span>
+          <div class="setting-row-right">
+            <select id="modelSelect" class="mini-select model-select" title="Local Ollama model"></select>
+            <button id="refreshBtn" class="icon-only" type="button" title="Refresh local models" aria-label="Refresh local models">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67"/><path d="M13.5 2.5v3h-3"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span class="setting-label">Cloud preset</span>
+          <div class="setting-row-right">
+            <select id="cloudPresetSelect" class="mini-select" title="Cloud preset">
+              <option value="cerebras">Cerebras</option>
+              <option value="groq">Groq</option>
+              <option value="openrouter" selected>OpenRouter</option>
+              <option value="deepseek">DeepSeek</option>
+              <option value="zai">Z.AI</option>
+              <option value="custom">Custom</option>
+            </select>
+            <button id="apiKeyBtn" class="pill-btn" type="button" title="Attach or update Cloud API Key">Add Key</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span class="setting-label">Privacy &amp; guard</span>
+          <div class="setting-row-right">
+            <button id="privacyBadge" class="pill-btn" type="button" title="Cycle privacy level">Ask</button>
+            <select id="permissionSelect" class="mini-select" title="Tool permission mode">
+              <option value="read-only">Read-only</option>
+              <option value="ask" selected>Ask</option>
+              <option value="auto-edit">Auto-edit</option>
+            </select>
+          </div>
+        </div>
+        <div class="setting-actions">
+          <button id="ollamaCtrlBtn" class="pill-btn" type="button" title="Start or Stop local Ollama server">Ollama</button>
+          <button id="pullModelBtn" class="pill-btn hidden" type="button" title="Pull a local Ollama model">Pull Model</button>
+          <button id="dockRightBtn" class="pill-btn" type="button" title="Move chat panel">Move Panel</button>
+        </div>
+      </div>
     </div>
   </div>
   <div id="messages" class="messages" data-vscode-context='{"webviewSection":"messages","preventDefaultContextMenuItems":false}'></div>
@@ -3001,33 +3100,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     <div class="composer">
       <div id="mentionPopup" class="mention-popup hidden"></div>
       <div id="contextChips" class="context-chips"></div>
-      <textarea id="promptInput" rows="2" placeholder="Ask Code-Y to edit, explain, or build... (@ to mention files)" data-vscode-context='{"webviewSection":"input","preventDefaultContextMenuItems":false}'></textarea>
+      <textarea id="promptInput" rows="2" placeholder="Ask Code-Y to edit, explain, or build... (@ files, ↑ recall)" data-vscode-context='{"webviewSection":"input","preventDefaultContextMenuItems":false}'></textarea>
       <div class="composer-footer">
         <div class="composer-controls">
-          <select id="chatModeSelect" class="mini-select" title="Chat mode">
+          <select id="chatModeSelect" class="hidden" aria-hidden="true">
             <option value="ask">Ask</option>
             <option value="edit" selected>Edit</option>
             <option value="agent">Agent (Beta)</option>
           </select>
-          <select id="routeSelect" class="mini-select" title="Routing mode">
-            <option value="auto" selected>Auto</option>
-            <option value="local">Local</option>
-            <option value="cloud">Cloud</option>
-          </select>
-          <select id="modelSelect" class="mini-select model-select" title="Local Ollama model"></select>
-          <select id="cloudPresetSelect" class="mini-select" title="Cloud preset">
-            <option value="cerebras">Cerebras</option>
-            <option value="groq">Groq</option>
-            <option value="openrouter" selected>OpenRouter</option>
-            <option value="deepseek">DeepSeek</option>
-            <option value="zai">Z.AI</option>
-            <option value="custom">Custom</option>
-          </select>
-          <select id="permissionSelect" class="mini-select" title="Tool permission mode">
-            <option value="read-only">Read-only</option>
-            <option value="ask" selected>Ask</option>
-            <option value="auto-edit">Auto-edit</option>
-          </select>
+          <button id="targetSummaryBtn" class="pill-btn model-summary-pill" type="button" title="Switch model, route, or permissions">Auto · Ollama ▾</button>
+          <span id="statusLine" class="status-line idle">Ready</span>
         </div>
         <div class="composer-actions">
           <button id="attachTerminalBtn" class="icon-only" type="button" title="Attach terminal output">&gt;_</button>

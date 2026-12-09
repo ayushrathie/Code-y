@@ -31,10 +31,12 @@ interface StoredMessageItem {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  chatMode?: ChatMode;
   route?: 'local' | 'cloud';
   model?: string;
   escalatedFrom?: string;
   statusText?: string;
+  outcomeNote?: string;
 }
 
 interface ActivityPayload {
@@ -83,7 +85,8 @@ type ExtensionMessage =
       state: 'idle' | 'loading' | 'running' | 'done' | 'error';
       text: string;
     }
-  | { type: 'userMessage'; text: string }
+  | { type: 'userMessage'; messageId?: string; text: string }
+  | { type: 'rewindTo'; messageId: string }
   | {
       type: 'assistantStart';
       messageId: string;
@@ -165,6 +168,13 @@ const routeSelect = document.getElementById('routeSelect') as HTMLSelectElement;
 const permissionSelect = document.getElementById('permissionSelect') as HTMLSelectElement;
 const cloudPresetSelect = document.getElementById('cloudPresetSelect') as HTMLSelectElement;
 const ollamaCtrlBtn = document.getElementById('ollamaCtrlBtn') as HTMLButtonElement;
+const ollamaStatusPill = document.getElementById('ollamaStatusPill') as HTMLButtonElement;
+const settingsBtn = document.getElementById('settingsBtn') as HTMLButtonElement;
+const settingsPopover = document.getElementById('settingsPopover') as HTMLDivElement;
+const targetSummaryBtn = document.getElementById('targetSummaryBtn') as HTMLButtonElement;
+const modeAskBtn = document.getElementById('modeAskBtn') as HTMLButtonElement;
+const modeEditBtn = document.getElementById('modeEditBtn') as HTMLButtonElement;
+const modeAgentBtn = document.getElementById('modeAgentBtn') as HTMLButtonElement;
 const pullModelBtn = document.getElementById('pullModelBtn') as HTMLButtonElement;
 const apiKeyBtn = document.getElementById('apiKeyBtn') as HTMLButtonElement;
 const privacyBadge = document.getElementById('privacyBadge') as HTMLButtonElement;
@@ -200,6 +210,8 @@ const messageAgentCards = new Map<
 
 let isStreaming = false;
 let isOllamaOnline = false;
+let lastUserPrompt = '';
+const renderedCards: Array<{ id: string; card: HTMLDivElement }> = [];
 let workspaceFiles: string[] = [];
 let currentContextState: ContextStatePayload = { openTabCount: 0 };
 let includeActiveFile = true;
@@ -231,22 +243,101 @@ function setStatus(state: 'idle' | 'loading' | 'running' | 'done' | 'error', tex
 
 let appByline = 'By Rathee Clan';
 
+function syncModeTabs(mode: string): void {
+  const map: Array<[HTMLButtonElement, string]> = [
+    [modeAskBtn, 'ask'],
+    [modeEditBtn, 'edit'],
+    [modeAgentBtn, 'agent'],
+  ];
+  for (const [btn, m] of map) {
+    if (!btn) continue;
+    if (m === mode) {
+      btn.classList.add('active');
+    } else {
+      btn.classList.remove('active');
+    }
+  }
+}
+
+function updateTargetSummary(): void {
+  const route = routeSelect.value || 'auto';
+  const modelName = modelSelect.value || (isOllamaOnline ? 'Ollama' : 'Offline');
+  const cloudPreset = cloudPresetSelect.value || 'openrouter';
+  if (targetSummaryBtn) {
+    if (route === 'cloud') {
+      targetSummaryBtn.textContent = `Cloud · ${cloudPreset} ▾`;
+    } else if (route === 'local') {
+      targetSummaryBtn.textContent = `${isOllamaOnline ? 'Local' : 'Ollama Off'} · ${modelName} ▾`;
+    } else {
+      targetSummaryBtn.textContent = `${isOllamaOnline ? `Auto · ${modelName}` : `Auto · ${cloudPreset}`} ▾`;
+    }
+  }
+  if (ollamaStatusPill) {
+    if (route === 'cloud') {
+      ollamaStatusPill.className = 'pill-btn status-pill active-blue';
+      ollamaStatusPill.textContent = `Cloud · ${cloudPreset}`;
+      ollamaStatusPill.title = 'Using Cloud provider (open settings to switch)';
+    } else if (isOllamaOnline) {
+      ollamaStatusPill.className = 'pill-btn status-pill active-green';
+      ollamaStatusPill.textContent = `● ${modelName}`;
+      ollamaStatusPill.title = 'Ollama running · click for quick settings';
+    } else {
+      ollamaStatusPill.className = 'pill-btn status-pill';
+      ollamaStatusPill.textContent = 'Start Ollama';
+      ollamaStatusPill.title = 'Click to start local Ollama server';
+    }
+  }
+}
+
+function setSettingsOpen(open: boolean): void {
+  if (!settingsPopover) return;
+  if (open) {
+    settingsPopover.classList.remove('hidden');
+  } else {
+    settingsPopover.classList.add('hidden');
+  }
+}
+
 function showEmptyStateIfNeeded(): void {
   if (messagesEl.children.length === 0) {
     const el = document.createElement('div');
     el.id = 'emptyState';
     el.className = 'empty-state';
+
+    const titleRow = document.createElement('div');
+    titleRow.className = 'empty-header';
     const brand = document.createElement('strong');
     brand.className = 'empty-brand';
     brand.textContent = 'Code-Y';
     const byline = document.createElement('span');
     byline.className = 'empty-byline';
     byline.textContent = appByline;
-    const hintLine = document.createElement('span');
-    hintLine.textContent = 'Ask to inspect, edit, or debug your workspace.';
-    const shortcutLine = document.createElement('span');
-    shortcutLine.textContent = 'Type @ to attach files · Cmd+K inline · Cmd+L toggle panel';
-    el.append(brand, ' ', byline, document.createElement('br'), hintLine, document.createElement('br'), shortcutLine);
+    titleRow.append(brand, ' ', byline);
+
+    const hintLine = document.createElement('div');
+    hintLine.className = 'empty-copy';
+    hintLine.textContent = 'Local-first edits, explanations, and guarded agent runs.';
+
+    const starters = document.createElement('div');
+    starters.className = 'empty-starters';
+    for (const label of ['Explain active file', 'Find bugs & fix', 'Summarize project']) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'starter-chip';
+      chip.textContent = label;
+      chip.onclick = () => {
+        promptInput.value = label;
+        autoResizeTextarea();
+        promptInput.focus();
+      };
+      starters.appendChild(chip);
+    }
+
+    const shortcutLine = document.createElement('div');
+    shortcutLine.className = 'empty-shortcuts';
+    shortcutLine.textContent = '@ mention files · ⌘K inline edit · ↑ edit last prompt';
+
+    el.append(titleRow, hintLine, starters, shortcutLine);
     messagesEl.appendChild(el);
   }
 }
@@ -281,6 +372,7 @@ function updateOllamaControl(online: boolean, modelCount: number): void {
       pullModelBtn.classList.add('hidden');
     }
   }
+  updateTargetSummary();
 }
 
 function updatePrivacyBadge(level: PrivacyLevel): void {
@@ -308,6 +400,7 @@ function updateSelectorVisibility(): void {
     modelSelect.classList.remove('hidden');
     cloudPresetSelect.classList.remove('hidden');
   }
+  updateTargetSummary();
 }
 
 function renderContextChips(): void {
@@ -418,16 +511,99 @@ function appendUndoWrap(
   card.appendChild(undoWrap);
 }
 
-function appendUserMessage(text: string): void {
+function appendUserMessage(text: string, messageId?: string): void {
   clearEmptyState();
+  lastUserPrompt = text;
+  const resolvedId = messageId || `usr_${Date.now()}_${renderedCards.length}`;
   const card = document.createElement('div');
   card.className = 'message user';
+  card.dataset.messageId = resolvedId;
+
   const body = document.createElement('div');
   body.className = 'message-body';
   body.textContent = text;
   card.appendChild(body);
+
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button';
+  editBtn.className = 'msg-edit-btn';
+  editBtn.textContent = 'Edit';
+  editBtn.title = 'Edit prompt and re-run from here';
+  editBtn.onclick = () => {
+    if (card.querySelector('.prompt-inline-edit')) {
+      return;
+    }
+    const editorWrap = document.createElement('div');
+    editorWrap.className = 'prompt-inline-edit';
+    const editor = document.createElement('textarea');
+    editor.className = 'prompt-inline-textarea';
+    editor.rows = 2;
+    editor.value = text;
+
+    const actions = document.createElement('div');
+    actions.className = 'prompt-inline-actions';
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.textContent = 'Save & Run';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'secondary';
+    cancelBtn.textContent = 'Cancel';
+
+    const submitInline = () => {
+      const updated = editor.value.trim();
+      if (!updated) {
+        return;
+      }
+      vscode.postMessage({
+        type: 'editPrompt',
+        messageId: resolvedId,
+        text: updated,
+        chatMode: chatModeSelect.value as ChatMode,
+        routeMode: routeSelect.value as 'auto' | 'local' | 'cloud',
+        hard: false,
+        includeActiveFile,
+        includeSelection,
+        includeOpenTabs,
+        mentionedFiles: Array.from(mentionedFiles),
+      });
+    };
+
+    saveBtn.onclick = submitInline;
+    cancelBtn.onclick = () => {
+      editorWrap.remove();
+      body.classList.remove('hidden');
+      editBtn.classList.remove('hidden');
+    };
+    editor.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        submitInline();
+      } else if (e.key === 'Escape') {
+        cancelBtn.click();
+      }
+    });
+
+    actions.append(cancelBtn, saveBtn);
+    editorWrap.append(editor, actions);
+    body.classList.add('hidden');
+    editBtn.classList.add('hidden');
+    card.appendChild(editorWrap);
+    editor.focus();
+  };
+  card.appendChild(editBtn);
+
+  renderedCards.push({ id: resolvedId, card });
   messagesEl.appendChild(card);
   scrollToBottom();
+}
+
+function appendStatusFooter(card: HTMLDivElement, text?: string): void {
+  if (!text) return;
+  const pill = document.createElement('div');
+  pill.className = 'assistant-status-pill';
+  pill.textContent = text;
+  card.appendChild(pill);
 }
 
 function startAssistantMessage(
@@ -487,6 +663,7 @@ function startAssistantMessage(
     card.insertBefore(agentRoot, body);
     messageAgentCards.set(messageId, { root: agentRoot, meter, planBox, logBox });
   }
+  renderedCards.push({ id: messageId, card });
   messagesEl.appendChild(card);
   messageBodies.set(messageId, body);
   messageRawText.set(messageId, initialText);
@@ -686,21 +863,93 @@ function sendPrompt(): void {
 sendBtn.addEventListener('click', sendPrompt);
 stopBtn.addEventListener('click', () => vscode.postMessage({ type: 'stop' }));
 refreshBtn.addEventListener('click', () => vscode.postMessage({ type: 'refreshModels' }));
-clearBtn.addEventListener('click', () => vscode.postMessage({ type: 'clearHistory' }));
-dockRightBtn.addEventListener('click', () => vscode.postMessage({ type: 'moveChatRight' }));
-apiKeyBtn.addEventListener('click', () => vscode.postMessage({ type: 'setApiKey' }));
-pullModelBtn.addEventListener('click', () => vscode.postMessage({ type: 'pullModel' }));
+clearBtn.addEventListener('click', () => {
+  setSettingsOpen(false);
+  vscode.postMessage({ type: 'clearHistory' });
+});
+dockRightBtn.addEventListener('click', () => {
+  setSettingsOpen(false);
+  vscode.postMessage({ type: 'moveChatRight' });
+});
+apiKeyBtn.addEventListener('click', () => {
+  setSettingsOpen(false);
+  vscode.postMessage({ type: 'setApiKey' });
+});
+pullModelBtn.addEventListener('click', () => {
+  setSettingsOpen(false);
+  vscode.postMessage({ type: 'pullModel' });
+});
 ollamaCtrlBtn.addEventListener('click', () => {
+  setSettingsOpen(false);
   vscode.postMessage({ type: isOllamaOnline ? 'stopOllama' : 'startOllama' });
+});
+if (ollamaStatusPill) {
+  ollamaStatusPill.addEventListener('click', () => {
+    if (routeSelect.value !== 'cloud' && !isOllamaOnline) {
+      vscode.postMessage({ type: 'startOllama' });
+    } else if (settingsPopover) {
+      setSettingsOpen(settingsPopover.classList.contains('hidden'));
+    }
+  });
+}
+if (settingsBtn) {
+  settingsBtn.addEventListener('click', () => {
+    if (settingsPopover) {
+      setSettingsOpen(settingsPopover.classList.contains('hidden'));
+    }
+  });
+}
+if (targetSummaryBtn) {
+  targetSummaryBtn.addEventListener('click', () => {
+    if (settingsPopover) {
+      setSettingsOpen(settingsPopover.classList.contains('hidden'));
+    }
+  });
+}
+for (const [btn, mode] of [
+  [modeAskBtn, 'ask'],
+  [modeEditBtn, 'edit'],
+  [modeAgentBtn, 'agent'],
+] as Array<[HTMLButtonElement, ChatMode]>) {
+  if (btn) {
+    btn.addEventListener('click', () => {
+      chatModeSelect.value = mode;
+      syncModeTabs(mode);
+      vscode.postMessage({ type: 'selectChatMode', chatMode: mode });
+    });
+  }
+}
+window.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && settingsPopover && !settingsPopover.classList.contains('hidden')) {
+    setSettingsOpen(false);
+  }
+});
+window.addEventListener('click', (ev) => {
+  if (!settingsPopover || settingsPopover.classList.contains('hidden')) {
+    return;
+  }
+  const t = ev.target as Node | null;
+  if (
+    t &&
+    typeof settingsPopover.contains === 'function' &&
+    !settingsPopover.contains(t) &&
+    !settingsBtn?.contains?.(t) &&
+    !targetSummaryBtn?.contains?.(t) &&
+    !ollamaStatusPill?.contains?.(t)
+  ) {
+    setSettingsOpen(false);
+  }
 });
 attachTerminalBtn.addEventListener('click', () => vscode.postMessage({ type: 'attachTerminal' }));
 privacyBadge.addEventListener('click', () => vscode.postMessage({ type: 'cyclePrivacy' }));
 
 modelSelect.addEventListener('focus', () => vscode.postMessage({ type: 'refreshModels' }));
-modelSelect.addEventListener('change', () =>
-  vscode.postMessage({ type: 'selectModel', model: modelSelect.value }),
-);
+modelSelect.addEventListener('change', () => {
+  updateTargetSummary();
+  vscode.postMessage({ type: 'selectModel', model: modelSelect.value });
+});
 chatModeSelect.addEventListener('change', () => {
+  syncModeTabs(chatModeSelect.value);
   vscode.postMessage({ type: 'selectChatMode', chatMode: chatModeSelect.value });
 });
 routeSelect.addEventListener('change', () => {
@@ -710,9 +959,10 @@ routeSelect.addEventListener('change', () => {
 permissionSelect.addEventListener('change', () =>
   vscode.postMessage({ type: 'selectPermission', permissionMode: permissionSelect.value }),
 );
-cloudPresetSelect.addEventListener('change', () =>
-  vscode.postMessage({ type: 'selectCloudPreset', preset: cloudPresetSelect.value }),
-);
+cloudPresetSelect.addEventListener('change', () => {
+  updateTargetSummary();
+  vscode.postMessage({ type: 'selectCloudPreset', preset: cloudPresetSelect.value });
+});
 
 function insertTextIntoPrompt(text: string): void {
   if (!text) {
@@ -843,6 +1093,13 @@ promptInput.addEventListener('keydown', (e) => {
     }
   }
 
+  if (e.key === 'ArrowUp' && !e.shiftKey && !promptInput.value.trim() && lastUserPrompt) {
+    e.preventDefault();
+    promptInput.value = lastUserPrompt;
+    autoResizeTextarea();
+    return;
+  }
+
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     sendPrompt();
@@ -858,6 +1115,9 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
       }
       if (msg.chatMode) {
         chatModeSelect.value = msg.chatMode;
+        syncModeTabs(msg.chatMode);
+      } else {
+        syncModeTabs(chatModeSelect.value);
       }
       routeSelect.value = msg.routeMode;
       permissionSelect.value = msg.permissionMode;
@@ -872,9 +1132,10 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
       renderContextChips();
 
       messagesEl.innerHTML = '';
+      renderedCards.length = 0;
       for (const item of msg.history ?? []) {
         if (item.role === 'user') {
-          appendUserMessage(item.text);
+          appendUserMessage(item.text, item.id);
         } else {
           startAssistantMessage(
             item.id,
@@ -882,7 +1143,15 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
             item.model ?? 'model',
             item.escalatedFrom,
             item.text,
+            item.chatMode,
           );
+          const restoredCard = messageContainers.get(item.id);
+          if (restoredCard) {
+            const summaryNote = item.outcomeNote
+              ? `${item.outcomeNote}${item.statusText ? ` · ${item.statusText}` : ''}`
+              : item.statusText;
+            appendStatusFooter(restoredCard, summaryNote);
+          }
         }
       }
       showEmptyStateIfNeeded();
@@ -890,6 +1159,8 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
     }
     case 'historyCleared': {
       messagesEl.innerHTML = '';
+      renderedCards.length = 0;
+      lastUserPrompt = '';
       messageBodies.clear();
       messageRawText.clear();
       messageContainers.clear();
@@ -898,6 +1169,23 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
       messageAgentCards.clear();
       showEmptyStateIfNeeded();
       setStatus('idle', 'New chat ready');
+      break;
+    }
+    case 'rewindTo': {
+      const idx = renderedCards.findIndex((r) => r.id === msg.messageId);
+      if (idx >= 0) {
+        const removed = renderedCards.splice(idx);
+        for (const item of removed) {
+          item.card.remove();
+          messageBodies.delete(item.id);
+          messageRawText.delete(item.id);
+          messageContainers.delete(item.id);
+          messageThoughtBoxes.delete(item.id);
+          messageActivities.delete(item.id);
+          messageAgentCards.delete(item.id);
+        }
+      }
+      showEmptyStateIfNeeded();
       break;
     }
     case 'contextState': {
@@ -979,7 +1267,7 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
       break;
     }
     case 'userMessage': {
-      appendUserMessage(msg.text);
+      appendUserMessage(msg.text, msg.messageId);
       break;
     }
     case 'assistantStart': {
@@ -1358,6 +1646,7 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
         if (actions.childElementCount > 0) {
           card.appendChild(actions);
         }
+        appendStatusFooter(card, msg.statusText);
         scrollToBottom();
       }
       break;

@@ -186,7 +186,18 @@ export function activate(context: vscode.ExtensionContext): void {
     });
     const journalView = new JournalViewProvider(taskJournal);
     const permissionLogView = new PermissionLogViewProvider(auditLog);
-    const homeView = new HomeViewProvider();
+    const homeView = new HomeViewProvider(async () => {
+      try {
+        const models = await ollamaProvider.listModels();
+        const active =
+          vscode.workspace.getConfiguration('code-y').get<string>('ollama.model', '').trim() ||
+          models[0]?.id ||
+          DEFAULT_LOCAL_MODEL;
+        return { ollamaOnline: true, activeModel: active };
+      } catch {
+        return { ollamaOnline: false, activeModel: DEFAULT_LOCAL_MODEL };
+      }
+    });
 
     const chatViewProvider = new ChatViewProvider(
       context.extensionUri,

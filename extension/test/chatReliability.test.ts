@@ -935,3 +935,216 @@ test('Agent mode editing HTML skips package.json npm test prompt, emits Step 2 p
     tmp.cleanup();
   }
 });
+
+test('WorkspaceChatHistory excludes active user prompt, appends results, and rewinds via truncateFrom cleanly', async () => {
+  const { WorkspaceChatHistory } = require('../src/storage/chatHistory');
+  const tmp = makeTmpWorkspace();
+  try {
+    const hist = new WorkspaceChatHistory(tmp.storageDir);
+    await hist.append('ws1', { id: 'u1', role: 'user', text: 'Explain app.js', chatMode: 'ask' });
+    await hist.append('ws1', { id: 'a1', role: 'assistant', text: 'app.js logs x.', statusText: 'local · 0.3s' });
+    await hist.append('ws1', { id: 'u2', role: 'user', text: 'Add helper', chatMode: 'edit' });
+    await hist.appendOutcomeNote('ws1', 'a1', 'Verified 72 tests');
+
+    const promptHist = hist.toPromptHistoryExcluding('u2', 10);
+    assert.equal(promptHist.length, 2, 'Should exclude in-flight u2 and keep prior u1+a1 turns');
+    assert.equal(promptHist[0].content, 'Explain app.js');
+    assert.match(promptHist[1].content, /Verified 72 tests/);
+
+    const removed = await hist.truncateFrom('ws1', 'u2');
+    assert.equal(removed?.id, 'u2');
+    const allAfter = hist.toAllMessages();
+    assert.equal(allAfter.length, 2);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test('Mock Ollama preserves earlier conversation turns without duplicating current prompt and supports editPrompt rewind', async () => {
+  const captured: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+  const encoder = new TextEncoder();
+  const server = startMockOllamaFetch((body, idx) => {
+    captured.push({ messages: body.messages as Array<{ role: string; content: string }> });
+    const reply =
+      idx === 1
+        ? 'Turn 1: app.js declares x = 1.'
+        : idx === 2
+          ? 'Turn 2 original answer.'
+          : 'Turn 2 edited JSDoc answer.';
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(encoder.encode(`${JSON.stringify({ message: { content: reply }, done: true })}\n`));
+          c.close();
+        },
+      }),
+      { status: 200 },
+    );
+  });
+
+  const tmp = makeTmpWorkspace();
+  const h = createHarness({
+    ollamaBaseUrl: server.url,
+    wsDir: tmp.wsDir,
+    storageDir: tmp.storageDir,
+    chatMode: 'ask',
+  });
+
+  try {
+    await h.sendMessage({ type: 'ready' });
+    await h.sendMessage({ type: 'send', text: 'First prompt about app.js', chatMode: 'ask', routeMode: 'local' });
+    const secondStart = h.posted.length;
+    await h.sendMessage({ type: 'send', text: 'Follow up question', chatMode: 'ask', routeMode: 'local' });
+    const secondSlice = h.posted.slice(secondStart);
+    const secondUserMsg = secondSlice.find((m) => m.type === 'userMessage');
+    assert.ok(secondUserMsg?.messageId, 'userMessage must include stable messageId for editing');
+
+    // Second request must carry Turn 1 (u + a) and must NOT duplicate "Follow up question" as an orphan history entry
+    const msgs2 = captured[1].messages;
+    assert.ok(msgs2.some((m) => m.role === 'user' && m.content === 'First prompt about app.js'));
+    assert.ok(msgs2.some((m) => m.role === 'assistant' && m.content.includes('Turn 1:')));
+    assert.equal(
+      msgs2.filter((m) => m.role === 'user' && m.content === 'Follow up question').length,
+      0,
+      'Current prompt must not be duplicated in prior history array',
+    );
+
+    const editStart = h.posted.length;
+    await h.sendMessage({
+      type: 'editPrompt',
+      messageId: String(secondUserMsg.messageId),
+      text: 'Edited follow up about JSDoc',
+      chatMode: 'ask',
+      routeMode: 'local',
+    });
+    const editSlice = h.posted.slice(editStart);
+    assert.ok(
+      editSlice.some((m) => m.type === 'rewindTo' && m.messageId === secondUserMsg.messageId),
+      'editPrompt must emit rewindTo before re-running',
+    );
+    const msgs3 = captured[2].messages;
+    assert.ok(msgs3.some((m) => m.role === 'user' && m.content === 'First prompt about app.js'));
+    assert.equal(
+      msgs3.some((m) => m.content.includes('Turn 2 original answer.')),
+      false,
+      'Rewound assistant turn must not leak into edited re-run',
+    );
+  } finally {
+    h.dispose();
+    await server.close();
+    tmp.cleanup();
+  }
+});
+
+test('Minimal webview supports segmented mode tabs, settings popover, ArrowUp recall, and rewindTo', () => {
+  const chatTs = fs.readFileSync(path.resolve(__dirname, '..', '..', 'src', 'ui', 'chatViewProvider.ts'), 'utf8');
+  const webviewJs = fs.readFileSync(path.resolve(__dirname, '..', '..', 'dist', 'webview.js'), 'utf8');
+  const bodyHtml = chatTs.slice(chatTs.indexOf('<body>'), chatTs.indexOf('<script nonce='));
+  const domIds = new Set([...bodyHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+
+  const posted: Array<Record<string, unknown>> = [];
+  const makeEl = (tag: string, id: string): Record<string, unknown> => {
+    const listeners: Record<string, Array<(e?: unknown) => void>> = {};
+    const classSet = new Set<string>(id === 'settingsPopover' ? ['hidden'] : []);
+    const el: Record<string, unknown> = {
+      tagName: tag.toUpperCase(),
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      style: {},
+      dataset: {},
+      children: [] as unknown[],
+      childElementCount: 0,
+      disabled: false,
+      selectionStart: 0,
+      selectionEnd: 0,
+      scrollHeight: 44,
+      scrollTop: 0,
+      classList: {
+        add: (c: string) => classSet.add(c),
+        remove: (c: string) => classSet.delete(c),
+        contains: (c: string) => classSet.has(c),
+      },
+      appendChild(c: unknown) {
+        (this.children as unknown[]).push(c);
+        this.childElementCount = (this.children as unknown[]).length;
+        return c;
+      },
+      append(...args: unknown[]) {
+        for (const a of args) (this as { appendChild(c: unknown): unknown }).appendChild(typeof a === 'string' ? { textContent: a } : a);
+      },
+      insertBefore(c: unknown) {
+        (this.children as unknown[]).unshift(c);
+        this.childElementCount = (this.children as unknown[]).length;
+        return c;
+      },
+      addEventListener(ev: string, fn: (e?: unknown) => void) {
+        (listeners[ev] ||= []).push(fn);
+      },
+      setAttribute() {},
+      focus() {},
+      select() {},
+      setSelectionRange() {},
+      setRangeText() {},
+      remove() {},
+      contains: () => false,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      trigger(ev: string, eObj?: unknown) {
+        for (const fn of listeners[ev] || []) fn(eObj);
+      },
+    };
+    return el;
+  };
+
+  const els: Record<string, Record<string, unknown>> = {};
+  for (const id of domIds) els[id] = makeEl('div', id);
+  els.chatModeSelect.value = 'edit';
+  els.routeSelect.value = 'auto';
+  els.permissionSelect.value = 'ask';
+
+  const winListeners: Record<string, Array<(e?: unknown) => void>> = {};
+  const ctx: Record<string, unknown> = {
+    console,
+    setTimeout,
+    clearTimeout,
+    acquireVsCodeApi: () => ({ postMessage: (m: Record<string, unknown>) => posted.push(m) }),
+    document: {
+      getElementById: (id: string) => els[id] || null,
+      createElement: (tag: string) => makeEl(tag, ''),
+      activeElement: null,
+    },
+    window: {
+      addEventListener: (ev: string, fn: (e?: unknown) => void) => {
+        (winListeners[ev] ||= []).push(fn);
+      },
+      getSelection: () => null,
+    },
+    navigator: {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(webviewJs, ctx);
+
+  // Segmented mode button updates hidden chatModeSelect and posts selectChatMode
+  (els.modeAgentBtn as { trigger(e: string): void }).trigger('click');
+  assert.equal(els.chatModeSelect.value, 'agent');
+  assert.ok(posted.some((p) => p.type === 'selectChatMode' && p.chatMode === 'agent'));
+
+  // Settings gear toggles settingsPopover visibility
+  assert.equal((els.settingsPopover.classList as { contains(c: string): boolean }).contains('hidden'), true);
+  (els.settingsBtn as { trigger(e: string): void }).trigger('click');
+  assert.equal((els.settingsPopover.classList as { contains(c: string): boolean }).contains('hidden'), false);
+
+  // User message sets lastUserPrompt for ArrowUp recall
+  for (const fn of winListeners.message || []) {
+    fn({ data: { type: 'userMessage', messageId: 'usr_99', text: 'Remember this prompt' } });
+  }
+  els.promptInput.value = '';
+  (els.promptInput as { trigger(e: string, o?: unknown): void }).trigger('keydown', {
+    key: 'ArrowUp',
+    shiftKey: false,
+    preventDefault() {},
+  });
+  assert.equal(els.promptInput.value, 'Remember this prompt');
+});
