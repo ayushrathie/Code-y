@@ -85,9 +85,23 @@ export async function gatherEditorContext(
         const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(safePath));
         const text = Buffer.from(bytes).toString('utf8');
         if (!text.includes('\u0000')) {
+          let preview = text;
+          if (text.length > perFileMax) {
+            const lines = text.replace(/\r\n/g, '\n').split('\n');
+            const numbered = lines.map((line, idx) => `${idx + 1}: ${line}`).join('\n');
+            if (numbered.length <= perFileMax) {
+              preview = numbered;
+            } else {
+              const headBudget = Math.floor(perFileMax * 0.42);
+              const tailBudget = Math.max(800, perFileMax - headBudget - 120);
+              const head = numbered.slice(0, headBudget);
+              const tail = numbered.slice(-tailBudget);
+              preview = `${head}\n... [middle omitted of ${lines.length} lines; call read_file with startLine/endLine if needed] ...\n${tail}`;
+            }
+          }
           mentionedFiles.push({
             path: rel,
-            content: text.slice(0, perFileMax),
+            content: preview,
           });
         }
       } catch {

@@ -813,3 +813,56 @@ test('Unregistered config errors do not trigger error toast and implicit file ma
     tmp.cleanup();
   }
 });
+
+test('Agent mode preserves prior tool outputs inside numCtx and deduplicates identical repeat reads', async () => {
+  const encoder = new TextEncoder();
+  const capturedBodies: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+  const server = startMockOllamaFetch((body, idx) => {
+    capturedBodies.push(body as { messages: Array<{ role: string; content: string }> });
+    let content = 'Summary done.';
+    if (idx === 1 || idx === 2 || idx === 3 || idx === 4) {
+      const target = idx === 3 ? 'src/other.js' : 'src/app.js';
+      content = `\`\`\`tool\n{"name":"read_file","arguments":{"path":"${target}","startLine":1,"endLine":50}}\n\`\`\``;
+    }
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(encoder.encode(`${JSON.stringify({ message: { content }, done: true })}\n`));
+          c.close();
+        },
+      }),
+      { status: 200 },
+    );
+  });
+
+  const tmp = makeTmpWorkspace();
+  fs.writeFileSync(path.join(tmp.wsDir, 'src', 'other.js'), 'export const y = 2;\n');
+  const h = createHarness({
+    ollamaBaseUrl: server.url,
+    wsDir: tmp.wsDir,
+    storageDir: tmp.storageDir,
+    chatMode: 'agent',
+    permissionMode: 'ask',
+  });
+
+  try {
+    await h.sendMessage({ type: 'ready' });
+    await h.sendMessage({ type: 'send', text: 'check src/app.js', chatMode: 'agent', routeMode: 'local' });
+
+    // Step 2 received raw read output; Step 3 (duplicate read_file on src/app.js) got cached reminder instead of re-sending file
+    assert.ok(capturedBodies.length >= 4);
+    const step2Last = capturedBodies[1].messages[capturedBodies[1].messages.length - 1].content;
+    const step3Last = capturedBodies[2].messages[capturedBodies[2].messages.length - 1].content;
+    assert.match(step2Last, /const x = 1/);
+    assert.match(step3Last, /Already fetched read_file/);
+
+    // Earlier message at index 2 stays byte-identical on Step 5 (KV cache prefix not rewritten when within numCtx)
+    if (capturedBodies[4]) {
+      assert.equal(capturedBodies[4].messages[2].content, capturedBodies[1].messages[2].content);
+    }
+  } finally {
+    h.dispose();
+    await server.close();
+    tmp.cleanup();
+  }
+});

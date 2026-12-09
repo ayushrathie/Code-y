@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.4] - 2026-12-10
+
+### Fixed
+- Preserved Ollama KV-cache prefixes across Agent steps whenever prompts fit `numCtx` (`8192–12288` upfront), compacting older tool outputs only on overflow so multi-step local runs no longer re-prefill from scratch.
+- Deduplicated identical repeat `read_file`, `list_files`, and `search_text` calls inside an Agent run (`seenReadCallsInRun`) and raised `read_file` chunk limits (`220` lines / `9,000` chars).
+- Switched oversized mentioned-file context previews to numbered head + tail slices so HTML/CSS/code files show both headers and body immediately on Step 1.
+
 ## [0.2.3] - 2026-12-10
 
 ### Fixed

@@ -1710,8 +1710,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       budgets.numPredict = plannerBudget.maxOutputTokens;
     } else if (this.chatMode === 'agent') {
       budgets.numPredict = Math.max(budgets.numPredict, cfg.get<number>('performance.numPredict', 1024));
-      // Allocate steady Agent context budget upfront so Ollama does not reallocate KV cache mid-run.
-      budgets.numCtx = Math.min(8192, Math.max(budgets.numCtx, cfg.get<number>('performance.numCtx', 4096), 6144));
+      // Allocate steady Agent context budget upfront so Ollama does not reallocate KV cache or compact mid-run.
+      budgets.numCtx = Math.min(12288, Math.max(budgets.numCtx, cfg.get<number>('performance.numCtx', 4096), 8192));
     }
 
     activeModel =
@@ -1886,6 +1886,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       : params.route === 'local'
         ? Math.min(4, MAX_AGENT_STEPS)
         : MAX_AGENT_STEPS;
+    const seenReadCallsInRun = new Map<string, string>();
+    let compactedLoopHistory = false;
 
       for (let step = 1; step <= stepLimit; step++) {
         if (abort.signal.aborted) {
@@ -1975,40 +1977,45 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
         };
 
-        const compactedToolMsgs = compactOlderToolResults(loopMessages, 2);
+        // Keep prior loopMessages byte-identical whenever they fit stepNumCtx so Ollama's KV prefix cache
+        // hits across every step; compact older tool results only on actual context overflow.
         let stepNumCtx = budgets.numCtx;
-        let stepTokenEst = countMessagesTokensExact(compactedToolMsgs, activeModel).tokens;
-        let rawStepInputMessages = compactedToolMsgs;
+        let rawStepInputMessages = loopMessages;
+        let stepTokenEst = countMessagesTokensExact(rawStepInputMessages, activeModel).tokens;
         if (stepTokenEst + 384 > stepNumCtx) {
-          const maxSafeCtx = Math.min(8192, Math.max(cfg.get<number>('performance.numCtx', 4096), 6144));
-          if (stepTokenEst + 512 <= maxSafeCtx) {
-            stepNumCtx = Math.min(8192, stepTokenEst + 768);
-          } else {
-            stepNumCtx = maxSafeCtx;
-            rawStepInputMessages = compactOlderToolResults(loopMessages, 1).map((m, idx, arr) => {
-              if (idx === 0 || idx === arr.length - 1) return m;
-              if (m.content.length > 2400) {
-                return { ...m, content: `${m.content.slice(0, 2200)}\n[... trimmed to fit context window ...]` };
+          compactedLoopHistory = true;
+          rawStepInputMessages = compactOlderToolResults(loopMessages, 2);
+          stepTokenEst = countMessagesTokensExact(rawStepInputMessages, activeModel).tokens;
+          if (stepTokenEst + 384 > stepNumCtx) {
+            const maxSafeCtx = Math.max(stepNumCtx, Math.min(12288, stepTokenEst + 768));
+            if (maxSafeCtx > stepNumCtx && stepTokenEst + 512 <= maxSafeCtx) {
+              stepNumCtx = maxSafeCtx;
+            } else {
+              rawStepInputMessages = compactOlderToolResults(loopMessages, 1).map((m, idx, arr) => {
+                if (idx === 0 || idx === arr.length - 1) return m;
+                if (m.content.length > 2400) {
+                  return { ...m, content: `${m.content.slice(0, 2200)}\n[... trimmed to fit context window ...]` };
+                }
+                return m;
+              });
+              stepTokenEst = countMessagesTokensExact(rawStepInputMessages, activeModel).tokens;
+              if (stepTokenEst + 256 > stepNumCtx) {
+                const trimmedCharsMax = Math.max(600, (stepNumCtx - 512) * 3);
+                const lastIdx = rawStepInputMessages.length - 1;
+                if (lastIdx >= 1 && rawStepInputMessages[lastIdx].content.length > trimmedCharsMax) {
+                  rawStepInputMessages = rawStepInputMessages.map((m, idx) =>
+                    idx === lastIdx
+                      ? { ...m, content: `${m.content.slice(0, trimmedCharsMax)}\n[... trimmed to fit ${stepNumCtx}-token context limit ...]` }
+                      : m,
+                  );
+                }
               }
-              return m;
-            });
-            stepTokenEst = countMessagesTokensExact(rawStepInputMessages, activeModel).tokens;
-            if (stepTokenEst + 256 > stepNumCtx) {
-              const trimmedCharsMax = Math.max(600, (stepNumCtx - 512) * 3);
-              const lastIdx = rawStepInputMessages.length - 1;
-              if (lastIdx >= 1 && rawStepInputMessages[lastIdx].content.length > trimmedCharsMax) {
-                rawStepInputMessages = rawStepInputMessages.map((m, idx) =>
-                  idx === lastIdx
-                    ? { ...m, content: `${m.content.slice(0, trimmedCharsMax)}\n[... trimmed to fit ${stepNumCtx}-token context limit ...]` }
-                    : m,
-                );
-              }
+              this.postMessage({
+                type: 'stepLog',
+                messageId,
+                text: `Adjusted context to fit ${stepNumCtx} tokens (step ${step}).`,
+              });
             }
-            this.postMessage({
-              type: 'stepLog',
-              messageId,
-              text: `Adjusted context to fit ${stepNumCtx} tokens (step ${step}).`,
-            });
           }
         }
         const stepInputMessages =
@@ -2372,6 +2379,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               }
               return { ok: true, output: `User answered: ${answer}`, decision: 'approved' as const };
             }
+            if (tc.name === 'read_file' || tc.name === 'list_files' || tc.name === 'search_text') {
+              const sig = `${tc.name}:${JSON.stringify(tc.arguments ?? {})}`;
+              if (!compactedLoopHistory && seenReadCallsInRun.has(sig)) {
+                return {
+                  ok: true,
+                  output: `Already fetched ${tc.name}(${String(tc.arguments?.path ?? tc.arguments?.glob ?? tc.arguments?.query ?? '')}) in an earlier step above. Do not repeat the same read; inspect another range or answer/edit now.`,
+                  decision: 'auto' as const,
+                };
+              }
+              const res = await toolExecutor.execute(tc);
+              if (res.ok) {
+                seenReadCallsInRun.set(sig, String(tc.arguments?.path ?? ''));
+              }
+              return res;
+            }
             return toolExecutor.execute(tc);
           };
 
@@ -2398,6 +2420,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             if (res.touchedFile) {
               touchedFiles.add(res.touchedFile);
               this.promptMemory.invalidateFile(res.touchedFile);
+              for (const [sig, fileRef] of seenReadCallsInRun.entries()) {
+                if (!fileRef || fileRef === res.touchedFile) {
+                  seenReadCallsInRun.delete(sig);
+                }
+              }
             }
             if (res.revertedForDiagnostics) {
               sawDiagnosticRevert = true;

@@ -138,7 +138,7 @@ export function buildMessages(input: PromptBuildInput): ChatMessage[] {
 
   if (chatMode === 'agent') {
     systemParts.push(
-      'Agent rules: Use only real paths visible in Workspace files, Open tabs, list_files, or search_text — never invent placeholder paths. Run read_file, list_files, and search_text freely without calling ask_user. For read-only questions (review, check out, explain, suggest, audit), inspect the relevant file(s) and give a clear, grounded answer without editing files. For edit tasks, start with a short update_plan checklist, make focused edits, and verify cleanly. Call ask_user only when requirements are genuinely ambiguous after inspecting.',
+      'Agent rules: Use only real paths visible in Workspace files, Open tabs, list_files, or search_text — never invent placeholder paths. Run read_file, list_files, and search_text freely without calling ask_user, and never re-read the same lines twice. Stop reading chunk-by-chunk once attached context or 1-2 reads answer the request: for read-only questions (review, check out, explain, suggest, audit), answer directly without editing; for edit tasks, plan briefly, edit, and verify cleanly.',
     );
   }
 
