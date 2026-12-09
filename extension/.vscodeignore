@@ -9,4 +9,8 @@ esbuild.config.mjs
 node_modules/**
 webview/*.ts
 **/*.map
+**/*.log
+**/.DS_Store
 *.vsix
+.env*
+SECURITY_AUDIT.md

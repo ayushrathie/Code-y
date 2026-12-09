@@ -69,19 +69,16 @@ export function validateLocalReply(params: {
   if (structuredJson || (parsed.editBlocks.length === 0 && parsed.codeBlocks.length === 0 && replyText.trim().startsWith('{'))) {
     const jsonParsed = parseStructuredJsonEditResponse(replyText);
     if (!jsonParsed.parseError) {
-      if (jsonParsed.editBlocks.length > 0) {
-        parsed.editBlocks = jsonParsed.editBlocks;
+      const meaningfulEdits = jsonParsed.editBlocks.filter((b) => b.search !== b.replace);
+      if (meaningfulEdits.length > 0) {
+        parsed.editBlocks = meaningfulEdits;
       } else if (jsonParsed.noChangeReason) {
         return { valid: true, parsed };
+      } else if (jsonParsed.editBlocks.length > 0 && !jsonParsed.noChangeReason) {
+        parsed.editBlocks = jsonParsed.editBlocks;
       }
-    } else if (structuredJson) {
-      return {
-        valid: false,
-        reason: 'no_parseable_edit',
-        detail: `Invalid structured JSON edit reply: ${jsonParsed.parseError}`,
-        parsed,
-      };
     }
+    // If structured JSON failed to parse, fall through to free-form SEARCH/REPLACE or code blocks.
   }
 
   if (/^NO_CHANGE:\s*.+$/im.test(replyText.trim())) {

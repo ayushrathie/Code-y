@@ -62,10 +62,10 @@ export function pickPreferredLocalModel(models: ModelInfo[], maxSafeModelGb = 4.
     const id = m.id.toLowerCase();
     let s = 0;
     if (/coder|codellama|deepseek-coder|starcoder|qwen2\.5-coder/.test(id)) s += 100;
-    if (/:3b\b/.test(id)) s += 30;
-    else if (/:1\.5b\b/.test(id)) s += 25;
-    else if (/:7b\b/.test(id)) s += 15;
-    else if (/:(14b|32b)\b/.test(id) && maxSafeModelGb >= 9) s += 35;
+    if (/:7b\b/.test(id)) s += 35;
+    else if (/:3b\b/.test(id)) s += 30;
+    else if (/:1\.5b\b/.test(id)) s += 15;
+    else if (/:(14b|32b)\b/.test(id) && maxSafeModelGb >= 9) s += 40;
     if (/granite|qwen3\.5|deepseek-r1/.test(id)) s -= 15;
     if (m.sizeBytes && m.sizeBytes > maxBytes) s -= 60;
     return s;

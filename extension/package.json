@@ -1,8 +1,8 @@
 {
   "name": "code-y",
   "displayName": "Code-Y",
-  "description": "Local-first AI coding assistant for Apple Silicon Macs using Ollama for local tasks and your own API key for harder tasks.",
-  "version": "0.2.1",
+  "description": "Local-first AI coding assistant for VS Code using Ollama for local tasks and your own API key for harder tasks, with Token Saver, checkpoints, and zero telemetry.",
+  "version": "0.2.2",
   "publisher": "code-y",
   "author": {
     "name": "Rathee Clan"
@@ -20,11 +20,17 @@
     "ai",
     "ollama",
     "local-llm",
-    "apple-silicon",
+    "byok",
     "coding-assistant",
-    "byok"
+    "agent",
+    "token-saver",
+    "privacy"
   ],
   "icon": "media/code-y-logo.png",
+  "galleryBanner": {
+    "color": "#080c07",
+    "theme": "dark"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },

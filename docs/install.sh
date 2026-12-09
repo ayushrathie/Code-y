@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Code-Y Installer for Apple Silicon Macs (16 GB RAM or more)
+# Code-Y Installer
+# - Extension (.vsix): macOS and Linux (VS Code, VSCodium, or Antigravity)
+# - Standalone App (--app): Apple Silicon Macs (arm64, 16 GB+ RAM recommended)
 # Usage:
 #   curl -fsSL https://codey.ratheefamily.com/install.sh | bash
 #   curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app
@@ -45,18 +47,38 @@ if [[ -z "${MODEL}" || ! "${MODEL}" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
   exit 1
 fi
 
-echo "==> 1. Checking hardware requirements..."
-if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
-  echo "Error: Code-Y requires an Apple Silicon (arm64) Mac."
+OS_NAME="$(uname -s)"
+ARCH_NAME="$(uname -m)"
+
+echo "==> 1. Checking platform and memory..."
+if [[ "${INSTALL_APP}" == "1" ]]; then
+  if [[ "${OS_NAME}" != "Darwin" || "${ARCH_NAME}" != "arm64" ]]; then
+    echo "Error: Standalone Code-Y.app requires an Apple Silicon (arm64) Mac."
+    echo "Tip: Omit --app on Intel Mac or Linux to install the VS Code extension instead."
+    exit 1
+  fi
+elif [[ "${OS_NAME}" != "Darwin" && "${OS_NAME}" != "Linux" ]]; then
+  echo "Error: install.sh supports macOS and Linux. On Windows, download code-y.vsix from Releases and run: code --install-extension code-y.vsix"
   exit 1
 fi
 
-MEM_BYTES="$(sysctl -n hw.memsize)"
-MIN_MEM_BYTES=$((16 * 1024 * 1024 * 1024))
-if (( MEM_BYTES < MIN_MEM_BYTES )); then
+MEM_GB=0
+if [[ "${OS_NAME}" == "Darwin" ]]; then
+  MEM_BYTES="$(sysctl -n hw.memsize)"
   MEM_GB=$((MEM_BYTES / 1024 / 1024 / 1024))
-  echo "Error: Code-Y requires at least 16 GB RAM (detected ${MEM_GB} GB)."
-  exit 1
+elif [[ -r /proc/meminfo ]]; then
+  MEM_KB="$(awk '/MemTotal:/ {print $2}' /proc/meminfo)"
+  if [[ -n "${MEM_KB}" ]]; then
+    MEM_GB=$((MEM_KB / 1024 / 1024))
+  fi
+fi
+
+if (( MEM_GB > 0 && MEM_GB < 16 )); then
+  echo "Note: Detected ~${MEM_GB} GB RAM (16 GB+ recommended for local 7B models)."
+  if [[ -z "${CODEY_MODEL:-}" ]]; then
+    MODEL="qwen2.5-coder:3b"
+    echo "Using lighter default local model: ${MODEL} (Cloud BYOK works on any RAM)."
+  fi
 fi
 
 TMP_DIR="$(mktemp -d)"
@@ -80,7 +102,14 @@ verify_sha256() {
     echo "Error: Missing or invalid SHA-256 checksum file for ${label}."
     exit 1
   fi
-  actual_sha="$(shasum -a 256 "${file_path}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+  if command -v shasum >/dev/null 2>&1; then
+    actual_sha="$(shasum -a 256 "${file_path}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    actual_sha="$(sha256sum "${file_path}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+  else
+    echo "Error: Neither shasum nor sha256sum is installed."
+    exit 1
+  fi
   if [[ -z "${actual_sha}" || "${expected_sha}" != "${actual_sha}" ]]; then
     echo "Error: SHA-256 verification failed for ${label}."
     echo "  Expected: ${expected_sha}"
@@ -172,18 +201,20 @@ else
     fi
   done
 
-  for app_base in "/Applications" "${HOME}/Applications"; do
-    for app_name in "Visual Studio Code.app" "VSCodium.app" "Antigravity.app"; do
-      bin_dir="${app_base}/${app_name}/Contents/Resources/app/bin"
-      if [[ -d "${bin_dir}" ]]; then
-        for bin_file in "${bin_dir}"/*; do
-          if [[ -f "${bin_file}" && -x "${bin_file}" ]]; then
-            add_cli "${bin_file}"
-          fi
-        done
-      fi
+  if [[ "${OS_NAME}" == "Darwin" ]]; then
+    for app_base in "/Applications" "${HOME}/Applications"; do
+      for app_name in "Visual Studio Code.app" "VSCodium.app" "Antigravity.app"; do
+        bin_dir="${app_base}/${app_name}/Contents/Resources/app/bin"
+        if [[ -d "${bin_dir}" ]]; then
+          for bin_file in "${bin_dir}"/*; do
+            if [[ -f "${bin_file}" && -x "${bin_file}" ]]; then
+              add_cli "${bin_file}"
+            fi
+          done
+        fi
+      done
     done
-  done
+  fi
 
   SUCCESS_COUNT=0
   if (( ${#CLIS[@]} > 0 )); then
@@ -209,18 +240,18 @@ fi
 
 echo "==> 4. Ensuring Ollama is installed and running..."
 if ! command -v ollama >/dev/null 2>&1; then
-  if command -v brew >/dev/null 2>&1; then
+  if [[ "${OS_NAME}" == "Darwin" ]] && command -v brew >/dev/null 2>&1; then
     echo "Installing Ollama via Homebrew..."
     brew install ollama
   else
-    echo "Homebrew was not found. Download Ollama from https://ollama.com/download"
-    echo "Then run: ollama serve & ollama pull ${MODEL}"
+    echo "Ollama was not found. Download it from https://ollama.com/download (or skip Ollama and attach a Cloud API key with 'Code-Y: Set API Key')."
+    echo "After installing Ollama later, run: ollama serve & ollama pull ${MODEL}"
     exit 0
   fi
 fi
 
 if ! curl -fsS "http://localhost:11434/api/tags" >/dev/null 2>&1; then
-  echo "Starting Ollama server with Apple Silicon optimizations..."
+  echo "Starting Ollama server..."
   OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 \
     nohup ollama serve >/tmp/code-y-ollama.log 2>&1 &
   WAITED=0
@@ -250,7 +281,9 @@ if [[ "${INSTALL_APP}" == "1" ]]; then
   echo "  1. Open Code-Y from Applications (or run: open -a Code-Y) and press Cmd+L to open the chat panel."
   echo "  2. Optionally attach your own Cloud API key via Command Palette: 'Code-Y: Set API Key'."
 else
-  echo "  1. Open VS Code, VSCodium, or Antigravity (or Code-Y.app) and press Cmd+L to open the Code-Y chat panel."
+  echo "  1. Open VS Code, VSCodium, or Antigravity (or Code-Y.app) and press Cmd+L (macOS) or Ctrl+L (Linux/Windows) to open the Code-Y chat panel."
   echo "  2. Optionally attach your own Cloud API key via Command Palette: 'Code-Y: Set API Key'."
-  echo "  Want the standalone Mac app instead? Run: curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app"
+  if [[ "${OS_NAME}" == "Darwin" && "${ARCH_NAME}" == "arm64" ]]; then
+    echo "  Want the standalone Mac app instead? Run: curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app"
+  fi
 fi

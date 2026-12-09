@@ -261,11 +261,12 @@ export class HistoryCompactor {
     localProvider?: ComputeProvider;
     localModel?: string;
     hasWarmLocalModel: () => Promise<boolean>;
+    hasForegroundActive?: () => boolean;
     freeMemoryMb?: () => number;
     onError?: (err: unknown) => void;
   }): Promise<boolean> {
-    if (this.backgroundInFlight) {
-      return this.backgroundInFlight.then(() => Boolean(this.pendingSummary));
+    if (this.backgroundInFlight || params.hasForegroundActive?.()) {
+      return Promise.resolve(Boolean(this.pendingSummary));
     }
 
     const nextCovered = (this.frozenEpoch?.coveredCount ?? 0) + this.epochMessages;
@@ -289,8 +290,11 @@ export class HistoryCompactor {
 
     const run = (async () => {
       try {
+        if (params.hasForegroundActive?.()) {
+          return;
+        }
         const isWarm = await params.hasWarmLocalModel();
-        if (!isWarm) {
+        if (!isWarm || params.hasForegroundActive?.()) {
           return;
         }
         const olderSlice = params.allMessages.slice(0, nextCovered);
@@ -319,6 +323,9 @@ export class HistoryCompactor {
             think: false,
           },
         )) {
+          if (params.hasForegroundActive?.()) {
+            return;
+          }
           if (ev.type === 'delta') {
             llmSummary += ev.text;
           }

@@ -904,3 +904,13 @@ button:disabled {
   border-radius: 10px;
   padding: 10px 12px;
 }
+
+.error-banner {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-left: 3px solid #f44747;
+  background: rgba(244, 71, 71, 0.1);
+  color: #f48771;
+  border-radius: 4px;
+  font-size: 12px;
+}

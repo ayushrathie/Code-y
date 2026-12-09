@@ -10,20 +10,7 @@
     "forceConsistentCasingInFileNames": true,
     "outDir": "./dist-test",
     "rootDir": ".",
-    "types": ["node"]
+    "types": ["node", "vscode"]
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"],
-  "exclude": [
-    "src/extension.ts",
-    "src/ui/**/*.ts",
-    "src/context/contextBuilder.ts",
-    "src/edits/editEngine.ts",
-    "src/edits/liveEditorWriter.ts",
-    "src/actions/fileActions.ts",
-    "src/actions/gitActions.ts",
-    "src/actions/debugHelper.ts",
-    "src/actions/benchmark.ts",
-    "src/tools/toolExecutor.ts",
-    "src/secrets/**/*.ts"
-  ]
+  "include": ["src/**/*.ts", "test/**/*.ts"]
 }

@@ -2,7 +2,17 @@
 
 **By Rathee Clan**
 
-A code editor for Apple Silicon Macs (`16 GB RAM or more`, `macOS 12 or later`) with local AI models through **Ollama** for small tasks and your own OpenAI-compatible API key for harder tasks.
+A local-first AI coding assistant for **VS Code** (`^1.85.0`, macOS / Windows / Linux) and standalone **Apple Silicon Macs** using **Ollama** for local tasks and your own OpenAI-compatible API key for harder tasks.
+
+## Install VS Code Extension (macOS, Windows, Linux)
+
+Use Code-Y inside **VS Code** (`^1.85.0`), **VSCodium**, or **Antigravity** on macOS, Windows, or Linux (Cloud BYOK works on any machine; local Ollama `7B` recommends `16 GB+` RAM, or `3B` on `8 GB+`):
+
+- **macOS / Linux:**
+  ```bash
+  curl -fsSL https://codey.ratheefamily.com/install.sh | bash
+  ```
+- **Windows / Manual `.vsix`:** Download `code-y.vsix` from [GitHub Releases](https://github.com/ayushrathie/Code-y/releases/latest), verify its SHA-256 (`code-y.vsix.sha256`), and install via `code --install-extension code-y.vsix` (or **Extensions** -> `...` -> **Install from VSIX...**).
 
 ## Install for Mac (Primary — No Gatekeeper Quarantine)
 
@@ -20,18 +30,9 @@ Or download **`Code-Y.dmg`** directly from [GitHub Releases](https://github.com/
 
 ## Requirements
 
-- Mac with Apple Silicon (`arm64`), **16 GB RAM or more**, running macOS 12 or later
-- [Ollama](https://ollama.com/) (`http://localhost:11434`, default local model `qwen2.5-coder:7b`) or an OpenAI-compatible Cloud API key (OpenRouter, Groq, Cerebras, DeepSeek, or custom endpoint)
-
-## VS Code Extension Install (Secondary)
-
-If you already use **VS Code** (`^1.85.0`), **VSCodium**, or **Antigravity**:
-
-```bash
-curl -fsSL https://codey.ratheefamily.com/install.sh | bash
-```
-
-Or download `code-y.vsix` from [GitHub Releases](https://github.com/ayushrathie/Code-y/releases/latest), verify it with `shasum -a 256 -c code-y.vsix.sha256`, and install it from **Extensions** -> `...` -> **Install from VSIX...** (or `code --install-extension code-y.vsix`).
+- **VS Code extension (`code-y.vsix`):** VS Code `^1.85.0` on macOS, Windows, or Linux (`Cloud BYOK` works on any RAM; local `qwen2.5-coder:7b` recommends 16 GB+ RAM, `3b` works with 8 GB+)
+- **Standalone Mac app (`Code-Y.app`):** Apple Silicon Mac (`arm64`), running macOS 12 or later
+- [Ollama](https://ollama.com/) (`http://localhost:11434`, default local model `qwen2.5-coder:7b`) or an OpenAI-compatible Cloud API key (OpenRouter, Groq, Cerebras, DeepSeek, Z.AI, or custom endpoint)
 
 If setting up Ollama manually in Terminal:
 
@@ -43,8 +44,8 @@ sleep 2 && ollama pull qwen2.5-coder:7b
 ## Privacy and Local Storage
 
 - Code-Y collects no analytics or usage data.
-- API keys are stored in the macOS Keychain via VS Code `SecretStorage` and are never written to workspace files.
-- Your task journal, permission log, and workspace chat history stay on your Mac.
+- API keys are stored in your OS Keychain / Credential Manager via VS Code `SecretStorage` and are never written to workspace files.
+- Your task journal, permission log, and workspace chat history stay on your machine.
 - Local tasks work offline once the model is downloaded.
 
 ## Development and Packaging

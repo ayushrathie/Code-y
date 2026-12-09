@@ -125,7 +125,17 @@ type ExtensionMessage =
       undoDisclaimer?: string;
       externalWarnings?: string[];
     }
-  | { type: 'assistantError'; messageId: string; text: string }
+  | {
+      type: 'assistantError';
+      messageId: string;
+      text: string;
+      canRetry?: boolean;
+      promptText?: string;
+      hasCheckpoint?: boolean;
+      undoDisclaimer?: string;
+      externalWarnings?: string[];
+    }
+  | { type: 'dismissPrompt'; requestId: string }
   | {
       type: 'approvalRequest';
       requestId: string;
@@ -169,7 +179,6 @@ const mentionPopup = document.getElementById('mentionPopup') as HTMLDivElement;
 const promptInput = document.getElementById('promptInput') as HTMLTextAreaElement;
 const sendBtn = document.getElementById('sendBtn') as HTMLButtonElement;
 const stopBtn = document.getElementById('stopBtn') as HTMLButtonElement;
-const hardToggle = document.getElementById('hardToggle') as HTMLInputElement;
 
 const messageBodies = new Map<string, HTMLDivElement>();
 const messageRawText = new Map<string, string>();
@@ -369,6 +378,44 @@ function renderContextChips(): void {
     };
     contextChipsEl.appendChild(chip);
   }
+}
+
+function appendUndoWrap(
+  card: HTMLDivElement,
+  messageId: string,
+  msg: { hasCheckpoint?: boolean; undoDisclaimer?: string; externalWarnings?: string[] },
+): void {
+  if (!msg.hasCheckpoint) {
+    return;
+  }
+  const undoWrap = document.createElement('div');
+  undoWrap.className = 'agent-undo-wrap';
+  undoWrap.dataset.undoMessageId = messageId;
+
+  const undoBtn = document.createElement('button');
+  undoBtn.className = 'danger';
+  undoBtn.textContent = 'Undo everything this run did';
+  undoBtn.onclick = () => {
+    undoBtn.disabled = true;
+    undoBtn.textContent = 'Restoring...';
+    vscode.postMessage({ type: 'undoAgentRun', messageId });
+  };
+  undoWrap.appendChild(undoBtn);
+
+  const note = document.createElement('div');
+  note.className = 'agent-undo-note';
+  note.textContent =
+    msg.undoDisclaimer ??
+    'Undo restores workspace files only and cannot reverse side effects of commands (installs, network calls, or files outside the workspace).';
+  undoWrap.appendChild(note);
+
+  if (msg.externalWarnings && msg.externalWarnings.length > 0) {
+    const warn = document.createElement('div');
+    warn.className = 'agent-undo-warn';
+    warn.textContent = `Warning: ${msg.externalWarnings.join('; ')}`;
+    undoWrap.appendChild(warn);
+  }
+  card.appendChild(undoWrap);
 }
 
 function appendUserMessage(text: string): void {
@@ -622,15 +669,13 @@ function sendPrompt(): void {
   mentionPopup.classList.add('hidden');
   const chatMode = chatModeSelect.value as ChatMode;
   const routeMode = routeSelect.value as 'auto' | 'local' | 'cloud';
-  const hard = hardToggle.checked;
-  hardToggle.checked = false;
 
   vscode.postMessage({
     type: 'send',
     text,
     chatMode,
     routeMode,
-    hard,
+    hard: false,
     includeActiveFile,
     includeSelection,
     includeOpenTabs,
@@ -1262,42 +1307,18 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
           actions.appendChild(noteBtn);
         }
 
-        if (msg.hasCheckpoint) {
-          const undoWrap = document.createElement('div');
-          undoWrap.className = 'agent-undo-wrap';
-          undoWrap.dataset.undoMessageId = msg.messageId;
-
-          const undoBtn = document.createElement('button');
-          undoBtn.className = 'danger';
-          undoBtn.textContent = 'Undo everything this run did';
-          undoBtn.onclick = () => {
-            undoBtn.disabled = true;
-            undoBtn.textContent = 'Restoring...';
-            vscode.postMessage({ type: 'undoAgentRun', messageId: msg.messageId });
-          };
-          undoWrap.appendChild(undoBtn);
-
-          const note = document.createElement('div');
-          note.className = 'agent-undo-note';
-          note.textContent =
-            msg.undoDisclaimer ??
-            'Undo restores workspace files only and cannot reverse side effects of commands (installs, network calls, or files outside the workspace).';
-          undoWrap.appendChild(note);
-
-          if (msg.externalWarnings && msg.externalWarnings.length > 0) {
-            const warn = document.createElement('div');
-            warn.className = 'agent-undo-warn';
-            warn.textContent = `Warning: ${msg.externalWarnings.join('; ')}`;
-            undoWrap.appendChild(warn);
-          }
-          card.appendChild(undoWrap);
-        }
+        appendUndoWrap(card, msg.messageId, msg);
 
         if (actions.childElementCount > 0) {
           card.appendChild(actions);
         }
         scrollToBottom();
       }
+      break;
+    }
+    case 'dismissPrompt': {
+      document.getElementById(`approval_${msg.requestId}`)?.remove();
+      document.getElementById(`question_${msg.requestId}`)?.remove();
       break;
     }
     case 'agentUndoDone': {
@@ -1327,9 +1348,44 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
       setStreaming(false);
       finalizeThoughtBox(msg.messageId);
       setStatus('error', msg.text);
+      const card = messageContainers.get(msg.messageId);
       const body = messageBodies.get(msg.messageId);
       if (body && !messageRawText.get(msg.messageId)) {
         body.textContent = msg.text;
+      } else if (card) {
+        const errBanner = document.createElement('div');
+        errBanner.className = 'error-banner';
+        errBanner.textContent = msg.text;
+        card.appendChild(errBanner);
+      }
+      if (card) {
+        appendUndoWrap(card, msg.messageId, msg);
+        if (msg.canRetry && msg.promptText) {
+          const actions = document.createElement('div');
+          actions.className = 'message-actions';
+          const retryBtn = document.createElement('button');
+          retryBtn.className = 'secondary';
+          retryBtn.textContent = 'Retry';
+          const retryPrompt = msg.promptText;
+          retryBtn.onclick = () => {
+            if (isStreaming) return;
+            retryBtn.disabled = true;
+            vscode.postMessage({
+              type: 'send',
+              text: retryPrompt,
+              chatMode: chatModeSelect.value as ChatMode,
+              routeMode: routeSelect.value as 'auto' | 'local' | 'cloud',
+              hard: false,
+              includeActiveFile,
+              includeSelection,
+              includeOpenTabs,
+              mentionedFiles: Array.from(mentionedFiles),
+            });
+          };
+          actions.appendChild(retryBtn);
+          card.appendChild(actions);
+        }
+        scrollToBottom();
       }
       break;
     }

@@ -205,6 +205,7 @@ export function activate(context: vscode.ExtensionContext): void {
       terminalTracker,
       llamaServerProvider,
       storageDir,
+      output,
     );
 
     const wrapCommand = (id: string, handler: (...args: unknown[]) => Promise<void> | void) =>

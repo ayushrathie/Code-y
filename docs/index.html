@@ -6,16 +6,16 @@
   <meta name="color-scheme" content="dark" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline' 'self'; script-src 'sha256-h+p/HaZ+t/wrbu5gmYWvwtl4DI9fe4nu7jNrbCDSKpw='; base-uri 'none'; form-action 'none'" />
   <title>Code-Y — By Rathee Clan</title>
-  <meta name="description" content="A code editor for Apple Silicon Macs with local AI models through Ollama and your own API key for harder tasks." />
+  <meta name="description" content="Local-first AI coding assistant for VS Code (macOS, Windows, Linux) and Code-Y for Apple Silicon Macs, using Ollama and your own API key." />
   <meta property="og:type" content="website" />
   <meta property="og:title" content="Code-Y — By Rathee Clan" />
-  <meta property="og:description" content="A code editor for Mac with local AI models and your own API key for harder tasks." />
+  <meta property="og:description" content="Local-first AI coding assistant in VS Code everywhere, or as a standalone Mac editor, with Ollama and your own API key." />
   <meta property="og:url" content="https://codey.ratheefamily.com/" />
   <meta property="og:image" content="https://codey.ratheefamily.com/assets/screenshot.png" />
   <meta property="og:image:alt" content="Code-Y editor window showing welcome actions, local Ollama status, and the chat sidebar" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Code-Y — By Rathee Clan" />
-  <meta name="twitter:description" content="A code editor for Mac with local AI models and your own API key for harder tasks." />
+  <meta name="twitter:description" content="Local-first AI coding assistant in VS Code everywhere, or as a standalone Mac editor, with Ollama and your own API key." />
   <meta name="twitter:image" content="https://codey.ratheefamily.com/assets/screenshot.png" />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <link rel="icon" type="image/png" href="favicon.png" />
@@ -517,12 +517,12 @@
           <a href="https://github.com/ayushrathie/Code-y/releases" target="_blank" rel="noopener noreferrer">Releases</a>
         </nav>
       </div>
-      <p class="pitch">A code editor for Mac with local AI models and your own API key for harder tasks.</p>
+      <p class="pitch">Local-first AI coding in VS Code everywhere &mdash; or as a standalone Mac editor &mdash; using Ollama for local tasks and your own API key for harder tasks.</p>
     </header>
 
     <main id="main">
       <section aria-labelledby="download-heading">
-        <h2 id="download-heading">Download</h2>
+        <h2 id="download-heading">Download Standalone Mac App</h2>
         <div class="card">
           <p class="meta-line" style="margin-bottom: 10px; color: var(--text);">
             <strong>Recommended for macOS (no Apple Gatekeeper malware dialog):</strong> verifies SHA-256, installs <code>Code-Y.app</code> into Applications, clears browser quarantine, and sets up Ollama.
@@ -535,7 +535,7 @@
             <a class="btn-primary" href="https://github.com/ayushrathie/Code-y/releases/latest/download/Code-Y.dmg" rel="noopener noreferrer">Download Code-Y.dmg</a>
             <a href="https://github.com/ayushrathie/Code-y/releases" target="_blank" rel="noopener noreferrer">All releases</a>
           </div>
-          <p class="meta-line">Version 0.2.1 · 2026-12-09 · 248 MB · Apple Silicon Mac, 16 GB RAM or more, macOS 12 or later</p>
+          <p class="meta-line">Version 0.2.1 &middot; 2026-12-09 &middot; 248 MB &middot; Apple Silicon Mac (<code>arm64</code>), 16 GB RAM or more recommended, macOS 12 or later</p>
           <div class="sha-row">
             <div class="sha-text">
               SHA-256: <code id="dmgSha">26102e0171942c595407a235f8821abfebc6a42ba83b7392d7cd03f741a23ed3</code>
@@ -578,11 +578,11 @@
         <div class="grid-3">
           <div class="card">
             <h3>Local first</h3>
-            <p>Small tasks run on your Mac via Ollama (<code>qwen2.5-coder:7b</code>).</p>
+            <p>Small tasks run locally via Ollama (<code>qwen2.5-coder:7b</code>, or <code>3b</code> on 8 GB machines).</p>
           </div>
           <div class="card">
             <h3>Your own key</h3>
-            <p>Use OpenRouter, Groq, Cerebras, DeepSeek, or a custom endpoint for hard tasks.</p>
+            <p>Use OpenRouter, Groq, Cerebras, DeepSeek, Z.AI, or any OpenAI-compatible HTTPS endpoint for hard tasks.</p>
           </div>
           <div class="card">
             <h3>Control</h3>
@@ -623,22 +623,29 @@
         <h2 id="privacy-heading">Privacy</h2>
         <div class="card">
           <p>
-            Code-Y collects no analytics or usage data. API keys stay in the macOS Keychain. The task journal and permission log remain on your Mac. Local tasks work offline once the model is downloaded.
+            Code-Y collects no analytics or usage data. API keys stay in your OS Keychain / Credential Manager via VS Code <code>SecretStorage</code>. The task journal and permission log remain on your machine. Local tasks work offline once the model is downloaded.
           </p>
         </div>
       </section>
 
       <section aria-labelledby="vscode-heading">
-        <h2 id="vscode-heading">Already use VS Code?</h2>
+        <h2 id="vscode-heading">Use in VS Code (macOS, Windows, Linux)</h2>
         <div class="card">
+          <p style="margin-bottom: 10px;">
+            Install the cross-platform <code>code-y.vsix</code> extension in VS Code (<code>^1.85.0</code>), VSCodium, or Antigravity. Use your own API key on any machine, or run local Ollama (<code>7B</code> on 16 GB+ RAM, <code>3B</code> on 8 GB+).
+          </p>
           <div class="cmd-box">
             <pre><code id="installCmd">curl -fsSL https://codey.ratheefamily.com/install.sh | bash</code></pre>
             <button class="btn-secondary" type="button" data-copy-target="installCmd" aria-label="Copy VS Code extension install command">Copy</button>
           </div>
+          <div class="cmd-box">
+            <pre><code id="vsixCliCmd">code --install-extension code-y.vsix</code></pre>
+            <button class="btn-secondary" type="button" data-copy-target="vsixCliCmd" aria-label="Copy cross-platform VSIX CLI install command">Copy</button>
+          </div>
           <ul>
-            <li>Checks Apple Silicon (16 GB+ RAM) and verifies <code>code-y.vsix</code> SHA-256</li>
-            <li>Installs into VS Code, VSCodium, or Antigravity if found</li>
-            <li>Sets up Ollama and <code>qwen2.5-coder:7b</code> without <code>sudo</code></li>
+            <li>Verifies <code>code-y.vsix</code> SHA-256 and installs automatically on macOS or Linux</li>
+            <li>On Windows, download <a href="https://github.com/ayushrathie/Code-y/releases/latest/download/code-y.vsix" rel="noopener noreferrer"><code>code-y.vsix</code></a> from Releases and run <code>code --install-extension code-y.vsix</code></li>
+            <li>Sets up Ollama without <code>sudo</code> (or skip local models and use Cloud BYOK)</li>
           </ul>
           <p class="script-note">
             Read before running:
@@ -655,20 +662,20 @@
             <p>Browser downloads from open-source releases without paid Apple Developer notarization trigger macOS Gatekeeper quarantine. Verify the <code>Code-Y.dmg</code> SHA-256 above, then run <code>xattr -cr /Applications/Code-Y.app &amp;&amp; open -a Code-Y</code> (or install via <code>curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app</code>, or choose <strong>Open Anyway</strong> in <strong>System Settings &gt; Privacy &amp; Security</strong>).</p>
           </details>
           <details>
-            <summary>Does my code leave my Mac?</summary>
-            <p>Not in Local mode. In Cloud mode, only the prompt and selected context go to the provider you configured with your own key.</p>
+            <summary>Does my code leave my machine?</summary>
+            <p>Not in Local mode. In Cloud mode, only the prompt and selected context (with secret redaction enabled) go to the provider you configured with your own key.</p>
           </details>
           <details>
             <summary>How do I uninstall?</summary>
-            <p>Drag <code>Code-Y.app</code> to the Trash. Remove downloaded models with <code>ollama rm qwen2.5-coder:7b</code>.</p>
+            <p>Drag <code>Code-Y.app</code> to the Trash (or run <code>code --uninstall-extension code-y.code-y</code>). Remove downloaded models with <code>ollama rm qwen2.5-coder:7b</code>.</p>
           </details>
           <details>
             <summary>Which models does it use?</summary>
-            <p>Local default is <code>qwen2.5-coder:7b</code> (compact <code>qwen2.5-coder:3b</code> also works). Cloud supports OpenRouter, Groq, Cerebras, DeepSeek, or custom OpenAI-compatible endpoints.</p>
+            <p>Local default is <code>qwen2.5-coder:7b</code> (<code>qwen2.5-coder:3b</code> also works on 8 GB machines). Cloud supports OpenRouter, Groq, Cerebras, DeepSeek, Z.AI, or custom OpenAI-compatible endpoints.</p>
           </details>
           <details>
-            <summary>Which Macs are supported?</summary>
-            <p>Apple Silicon Macs (<code>arm64</code>) with 16 GB or more RAM running macOS 12 or later.</p>
+            <summary>Which OS and hardware are supported?</summary>
+            <p><strong>VS Code extension (<code>code-y.vsix</code>):</strong> macOS, Windows, and Linux on VS Code <code>^1.85.0</code> (Cloud BYOK works on any RAM; local <code>7B</code> recommends 16 GB+ RAM, <code>3B</code> works on 8 GB+). <strong>Standalone <code>Code-Y.app</code>:</strong> Apple Silicon Macs (<code>arm64</code>) running macOS 12 or later.</p>
           </details>
           <details>
             <summary>How do updates work?</summary>

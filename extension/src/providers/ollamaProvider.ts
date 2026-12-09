@@ -2,6 +2,12 @@ import { ChatMessage, ComputeProvider, ModelInfo, StreamEvent, StreamOptions, To
 import { validateOllamaBaseUrl } from './cloudPresets';
 import { isEmbeddingModel } from './modelFilter';
 import { normalizeNativeToolCall } from '../tools/toolProtocol';
+import {
+  fetchWithTimeout,
+  isAbortLikeError,
+  readChunkWithTimeout,
+  StreamTimeoutError,
+} from './streamHelpers';
 
 export interface OllamaConfig {
   baseUrl: string;
@@ -151,6 +157,10 @@ export class OllamaProvider implements ComputeProvider {
 
     yield { type: 'loading', model: opts.model };
 
+    const connectTimeoutMs = opts.connectTimeoutMs ?? 15_000;
+    const firstTokenTimeoutMs = opts.firstTokenTimeoutMs ?? 90_000;
+    const idleTimeoutMs = opts.idleTimeoutMs ?? 30_000;
+
     const sendChatRequest = (includeTools: boolean, includeThink: boolean) => {
       const payload: Record<string, unknown> = {
         model: opts.model,
@@ -176,12 +186,17 @@ export class OllamaProvider implements ComputeProvider {
       if (includeTools && opts.tools && opts.tools.length > 0) {
         payload.tools = opts.tools;
       }
-      return fetch(`${baseUrl}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: opts.signal,
-        body: JSON.stringify(payload),
-      });
+      return fetchWithTimeout(
+        (signal) =>
+          fetch(`${baseUrl}/api/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal,
+            body: JSON.stringify(payload),
+          }),
+        connectTimeoutMs,
+        opts.signal,
+      );
     };
 
     let response: Response;
@@ -209,7 +224,11 @@ export class OllamaProvider implements ComputeProvider {
         return;
       }
     } catch (err) {
-      if (isAbortError(err)) {
+      if (err instanceof StreamTimeoutError) {
+        yield { type: 'error', code: 'TIMEOUT', message: err.message };
+        return;
+      }
+      if (isAbortLikeError(err) || isAbortError(err)) {
         yield { type: 'error', code: 'ABORTED', message: 'Generation stopped.' };
         return;
       }
@@ -240,12 +259,70 @@ export class OllamaProvider implements ComputeProvider {
     const decoder = new TextDecoder();
     let buffer = '';
     let emittedDone = false;
+    let sawFirstChunk = false;
     let ttftMs: number | undefined;
     const collectedToolCalls: ToolCall[] = [];
 
+    const handleParsedChunk = async function* (chunk: OllamaChatChunk): AsyncIterable<StreamEvent> {
+      sawFirstChunk = true;
+      if (chunk.error) {
+        yield { type: 'error', code: 'API_ERROR', message: chunk.error };
+        emittedDone = true;
+        return;
+      }
+
+      if (chunk.message?.tool_calls) {
+        for (const rawCall of chunk.message.tool_calls) {
+          const normalized = normalizeNativeToolCall({
+            id: rawCall.id,
+            name: rawCall.function?.name,
+            arguments: rawCall.function?.arguments,
+          });
+          if (normalized) {
+            collectedToolCalls.push(normalized);
+          }
+        }
+      }
+
+      const thinkingDelta = chunk.message?.thinking;
+      if (thinkingDelta) {
+        yield { type: 'thinking', text: thinkingDelta };
+      }
+
+      const delta = chunk.message?.content;
+      if (delta) {
+        if (ttftMs === undefined) {
+          ttftMs = Date.now() - startedAt;
+        }
+        yield { type: 'delta', text: delta };
+      }
+
+      if (chunk.done) {
+        emittedDone = true;
+        if (collectedToolCalls.length > 0) {
+          yield { type: 'tool_calls', calls: collectedToolCalls };
+        }
+        const tokensPerSec =
+          chunk.eval_count && chunk.eval_duration && chunk.eval_duration > 0
+            ? Number((chunk.eval_count / (chunk.eval_duration / 1e9)).toFixed(1))
+            : undefined;
+
+        yield {
+          type: 'done',
+          doneReason: chunk.done_reason,
+          promptTokens: chunk.prompt_eval_count,
+          completionTokens: chunk.eval_count,
+          tokensPerSec,
+          ttftMs,
+          latencyMs: Date.now() - startedAt,
+        };
+      }
+    };
+
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        const readTimeout = sawFirstChunk ? idleTimeoutMs : firstTokenTimeoutMs;
+        const { done, value } = await readChunkWithTimeout(reader, readTimeout, opts.model, opts.signal);
         if (done) {
           break;
         }
@@ -267,91 +344,53 @@ export class OllamaProvider implements ComputeProvider {
             continue;
           }
 
-          if (chunk.error) {
-            yield { type: 'error', code: 'API_ERROR', message: chunk.error };
-            return;
-          }
-
-          if (chunk.message?.tool_calls) {
-            for (const rawCall of chunk.message.tool_calls) {
-              const normalized = normalizeNativeToolCall({
-                id: rawCall.id,
-                name: rawCall.function?.name,
-                arguments: rawCall.function?.arguments,
-              });
-              if (normalized) {
-                collectedToolCalls.push(normalized);
-              }
+          for await (const ev of handleParsedChunk(chunk)) {
+            yield ev;
+            if (ev.type === 'error' || ev.type === 'done') {
+              return;
             }
-          }
-
-          const thinkingDelta = chunk.message?.thinking;
-          if (thinkingDelta) {
-            yield { type: 'thinking', text: thinkingDelta };
-          }
-
-          const delta = chunk.message?.content;
-          if (delta) {
-            if (ttftMs === undefined) {
-              ttftMs = Date.now() - startedAt;
-            }
-            yield { type: 'delta', text: delta };
-          }
-
-          if (chunk.done) {
-            emittedDone = true;
-            if (collectedToolCalls.length > 0) {
-              yield { type: 'tool_calls', calls: collectedToolCalls };
-            }
-            const tokensPerSec =
-              chunk.eval_count && chunk.eval_duration && chunk.eval_duration > 0
-                ? Number((chunk.eval_count / (chunk.eval_duration / 1e9)).toFixed(1))
-                : undefined;
-
-            yield {
-              type: 'done',
-              doneReason: chunk.done_reason,
-              promptTokens: chunk.prompt_eval_count,
-              completionTokens: chunk.eval_count,
-              tokensPerSec,
-              ttftMs,
-              latencyMs: Date.now() - startedAt,
-            };
-            return;
           }
         }
       }
 
+      buffer += decoder.decode();
       if (buffer.trim()) {
         try {
           const chunk = JSON.parse(buffer.trim()) as OllamaChatChunk;
-          if (chunk.message?.content) {
-            yield { type: 'delta', text: chunk.message.content };
-          }
-          if (chunk.done) {
-            emittedDone = true;
-            const tokensPerSec =
-              chunk.eval_count && chunk.eval_duration && chunk.eval_duration > 0
-                ? Number((chunk.eval_count / (chunk.eval_duration / 1e9)).toFixed(1))
-                : undefined;
-            yield {
-              type: 'done',
-              promptTokens: chunk.prompt_eval_count,
-              completionTokens: chunk.eval_count,
-              tokensPerSec,
-              latencyMs: Date.now() - startedAt,
-            };
+          for await (const ev of handleParsedChunk(chunk)) {
+            yield ev;
+            if (ev.type === 'error' || ev.type === 'done') {
+              return;
+            }
           }
         } catch {
-          // Ignore trailing incomplete JSON on abrupt stream close.
+          yield {
+            type: 'error',
+            code: 'API_ERROR',
+            message: 'Ollama stream ended with incomplete JSON data.',
+          };
+          return;
         }
       }
 
       if (!emittedDone) {
-        yield { type: 'done', latencyMs: Date.now() - startedAt };
+        if (!sawFirstChunk) {
+          yield {
+            type: 'error',
+            code: 'API_ERROR',
+            message: 'Ollama closed the stream without returning any data.',
+          };
+          return;
+        }
+        if (collectedToolCalls.length > 0) {
+          yield { type: 'tool_calls', calls: collectedToolCalls };
+        }
+        yield { type: 'done', doneReason: 'eof', latencyMs: Date.now() - startedAt };
       }
     } catch (err) {
-      if (isAbortError(err)) {
+      if (err instanceof StreamTimeoutError) {
+        yield { type: 'error', code: 'TIMEOUT', message: err.message };
+      } else if (isAbortLikeError(err) || isAbortError(err)) {
         yield { type: 'error', code: 'ABORTED', message: 'Generation stopped.' };
       } else {
         yield {

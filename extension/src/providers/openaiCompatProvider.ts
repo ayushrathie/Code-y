@@ -9,6 +9,12 @@ import {
 import { ChatMessage, ComputeProvider, ModelInfo, StreamEvent, StreamOptions, ToolCall } from './types';
 import { stripSecrets } from '../storage/sanitizer';
 import { normalizeNativeToolCall } from '../tools/toolProtocol';
+import {
+  fetchWithTimeout,
+  isAbortLikeError,
+  readChunkWithTimeout,
+  StreamTimeoutError,
+} from './streamHelpers';
 
 export interface CloudProviderConfig {
   preset: CloudPresetId;
@@ -203,16 +209,25 @@ export class OpenAICompatProvider implements ComputeProvider {
       return payload;
     };
 
+    const connectTimeoutMs = opts.connectTimeoutMs ?? 15_000;
+    const firstTokenTimeoutMs = opts.firstTokenTimeoutMs ?? 60_000;
+    const idleTimeoutMs = opts.idleTimeoutMs ?? 30_000;
+
     const sendRequest = (includeCacheParam: boolean, includeStreamOpts: boolean): Promise<Response> =>
-      fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        signal: opts.signal,
-        body: JSON.stringify(buildPayload(includeCacheParam, includeStreamOpts)),
-      });
+      fetchWithTimeout(
+        (signal) =>
+          fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+            },
+            signal,
+            body: JSON.stringify(buildPayload(includeCacheParam, includeStreamOpts)),
+          }),
+        connectTimeoutMs,
+        opts.signal,
+      );
 
     let response: Response;
     try {
@@ -235,7 +250,11 @@ export class OpenAICompatProvider implements ComputeProvider {
         response = await sendRequest(useCache, useStreamOpts);
       }
     } catch (err) {
-      if (isAbortError(err)) {
+      if (err instanceof StreamTimeoutError) {
+        yield { type: 'error', code: 'TIMEOUT', message: err.message };
+        return;
+      }
+      if (isAbortLikeError(err) || isAbortError(err)) {
         yield { type: 'error', code: 'ABORTED', message: 'Generation stopped.' };
         return;
       }
@@ -287,6 +306,7 @@ export class OpenAICompatProvider implements ComputeProvider {
     let completionTokens: number | undefined;
     let cachedTokens: number | undefined;
     let doneReason: string | undefined;
+    let sawFirstChunk = false;
     let totalChars = 0;
     let ttftMs: number | undefined;
     const partialToolCalls = new Map<number, { id?: string; name: string; arguments: string }>();
@@ -306,9 +326,92 @@ export class OpenAICompatProvider implements ComputeProvider {
       return out;
     };
 
+    const handleSseLine = async function* (
+      rawLine: string,
+      isTrailingFlush = false,
+    ): AsyncIterable<StreamEvent | { kind: 'done_sentinel' }> {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('data:')) {
+        return;
+      }
+
+      const payload = line.slice(5).trim();
+      if (payload === '[DONE]') {
+        yield { kind: 'done_sentinel' };
+        return;
+      }
+
+      let parsed: OpenAISSEChunk;
+      try {
+        parsed = JSON.parse(payload) as OpenAISSEChunk;
+      } catch {
+        if (isTrailingFlush) {
+          yield {
+            type: 'error',
+            code: 'API_ERROR',
+            message: 'Cloud stream ended with incomplete JSON data.',
+          };
+        }
+        return;
+      }
+      sawFirstChunk = true;
+
+      if (parsed.error?.message) {
+        yield { type: 'error', code: 'API_ERROR', message: stripSecrets(parsed.error.message) };
+        return;
+      }
+
+      if (parsed.usage) {
+        promptTokens = parsed.usage.prompt_tokens ?? promptTokens;
+        completionTokens = parsed.usage.completion_tokens ?? completionTokens;
+        const hit =
+          parsed.usage.prompt_tokens_details?.cached_tokens ??
+          parsed.usage.prompt_cache_hit_tokens;
+        if (typeof hit === 'number') {
+          cachedTokens = hit;
+        }
+      }
+
+      const finishReason = parsed.choices?.[0]?.finish_reason;
+      if (finishReason) {
+        doneReason = finishReason;
+      }
+
+      const deltaObj = parsed.choices?.[0]?.delta;
+      if (deltaObj?.tool_calls) {
+        for (const tcDelta of deltaObj.tool_calls) {
+          const idx = tcDelta.index ?? 0;
+          const cur = partialToolCalls.get(idx) ?? {
+            id: tcDelta.id,
+            name: '',
+            arguments: '',
+          };
+          if (tcDelta.id) cur.id = tcDelta.id;
+          if (tcDelta.function?.name) cur.name += tcDelta.function.name;
+          if (tcDelta.function?.arguments) cur.arguments += tcDelta.function.arguments;
+          partialToolCalls.set(idx, cur);
+        }
+      }
+
+      const thinkingDelta = deltaObj?.reasoning_content ?? deltaObj?.reasoning;
+      if (thinkingDelta) {
+        yield { type: 'thinking', text: thinkingDelta };
+      }
+
+      const delta = deltaObj?.content;
+      if (delta) {
+        if (ttftMs === undefined) {
+          ttftMs = Date.now() - startedAt;
+        }
+        totalChars += delta.length;
+        yield { type: 'delta', text: delta };
+      }
+    };
+
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        const readTimeout = sawFirstChunk ? idleTimeoutMs : firstTokenTimeoutMs;
+        const { done, value } = await readChunkWithTimeout(reader, readTimeout, model, opts.signal);
         if (done) {
           break;
         }
@@ -318,95 +421,60 @@ export class OpenAICompatProvider implements ComputeProvider {
         buffer = lines.pop() ?? '';
 
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line || !line.startsWith('data:')) {
-            continue;
-          }
-
-          const payload = line.slice(5).trim();
-          if (payload === '[DONE]') {
-            const toolCalls = finalizeToolCalls();
-            if (toolCalls.length > 0) {
-              yield { type: 'tool_calls', calls: toolCalls };
-            }
-            const latencyMs = Date.now() - startedAt;
-            const estCompletion = completionTokens ?? Math.max(1, Math.round(totalChars / 4));
-            const tokensPerSec =
-              latencyMs > 0 ? Number(((estCompletion / latencyMs) * 1000).toFixed(1)) : undefined;
-            yield {
-              type: 'done',
-              doneReason,
-              promptTokens,
-              completionTokens: estCompletion,
-              cachedTokens,
-              tokensPerSec,
-              ttftMs,
-              latencyMs,
-            };
-            return;
-          }
-
-          let parsed: OpenAISSEChunk;
-          try {
-            parsed = JSON.parse(payload) as OpenAISSEChunk;
-          } catch {
-            continue;
-          }
-
-          if (parsed.error?.message) {
-            yield { type: 'error', code: 'API_ERROR', message: stripSecrets(parsed.error.message) };
-            return;
-          }
-
-          if (parsed.usage) {
-            promptTokens = parsed.usage.prompt_tokens ?? promptTokens;
-            completionTokens = parsed.usage.completion_tokens ?? completionTokens;
-            const hit =
-              parsed.usage.prompt_tokens_details?.cached_tokens ??
-              parsed.usage.prompt_cache_hit_tokens;
-            if (typeof hit === 'number') {
-              cachedTokens = hit;
-            }
-          }
-
-          const finishReason = parsed.choices?.[0]?.finish_reason;
-          if (finishReason) {
-            doneReason = finishReason;
-          }
-
-          const deltaObj = parsed.choices?.[0]?.delta;
-          if (deltaObj?.tool_calls) {
-            for (const tcDelta of deltaObj.tool_calls) {
-              const idx = tcDelta.index ?? 0;
-              const cur = partialToolCalls.get(idx) ?? {
-                id: tcDelta.id,
-                name: '',
-                arguments: '',
+          for await (const item of handleSseLine(rawLine, false)) {
+            if ('kind' in item && item.kind === 'done_sentinel') {
+              const toolCalls = finalizeToolCalls();
+              if (toolCalls.length > 0) {
+                yield { type: 'tool_calls', calls: toolCalls };
+              }
+              const latencyMs = Date.now() - startedAt;
+              const estCompletion = completionTokens ?? Math.max(1, Math.round(totalChars / 4));
+              const tokensPerSec =
+                latencyMs > 0 ? Number(((estCompletion / latencyMs) * 1000).toFixed(1)) : undefined;
+              yield {
+                type: 'done',
+                doneReason,
+                promptTokens,
+                completionTokens: estCompletion,
+                cachedTokens,
+                tokensPerSec,
+                ttftMs,
+                latencyMs,
               };
-              if (tcDelta.id) cur.id = tcDelta.id;
-              if (tcDelta.function?.name) cur.name += tcDelta.function.name;
-              if (tcDelta.function?.arguments) cur.arguments += tcDelta.function.arguments;
-              partialToolCalls.set(idx, cur);
+              return;
+            }
+            const ev = item as StreamEvent;
+            yield ev;
+            if (ev.type === 'error') {
+              return;
             }
           }
+        }
+      }
 
-          const thinkingDelta = deltaObj?.reasoning_content ?? deltaObj?.reasoning;
-          if (thinkingDelta) {
-            yield { type: 'thinking', text: thinkingDelta };
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for await (const item of handleSseLine(buffer, true)) {
+          if ('kind' in item && item.kind === 'done_sentinel') {
+            break;
           }
-
-          const delta = deltaObj?.content;
-          if (delta) {
-            if (ttftMs === undefined) {
-              ttftMs = Date.now() - startedAt;
-            }
-            totalChars += delta.length;
-            yield { type: 'delta', text: delta };
+          const ev = item as StreamEvent;
+          yield ev;
+          if (ev.type === 'error') {
+            return;
           }
         }
       }
 
       const toolCalls = finalizeToolCalls();
+      if (!sawFirstChunk && totalChars === 0 && toolCalls.length === 0) {
+        yield {
+          type: 'error',
+          code: 'API_ERROR',
+          message: 'Cloud endpoint closed the stream without returning any data.',
+        };
+        return;
+      }
       if (toolCalls.length > 0) {
         yield { type: 'tool_calls', calls: toolCalls };
       }
@@ -425,7 +493,9 @@ export class OpenAICompatProvider implements ComputeProvider {
         latencyMs,
       };
     } catch (err) {
-      if (isAbortError(err)) {
+      if (err instanceof StreamTimeoutError) {
+        yield { type: 'error', code: 'TIMEOUT', message: err.message };
+      } else if (isAbortLikeError(err) || isAbortError(err)) {
         yield { type: 'error', code: 'ABORTED', message: 'Generation stopped.' };
       } else {
         yield {

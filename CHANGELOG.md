@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.2] - 2026-12-10
+
+### Fixed
+- Eliminated stuck spinners and hanging chat runs across Ask, Edit, and Agent (Beta) modes with explicit connect, first-token, and idle stream watchdogs plus guaranteed single terminal state cleanup (`done`, `stopped`, `cap_reached`, `error`, or `timed_out`).
+- Added an interactive **Retry** banner for failed/timed-out prompts, prevented background compaction during active foreground requests, and ensured Ask mode never receives forced edit JSON schemas.
+- Added prompt-vs-`num_ctx` preflight trimming, approval/question timeouts with clean Stop cancellation, malformed tool-call recovery in Agent mode, and preferred `7b > 3b > 1.5b` default local model ordering.
+- Fixed null-safe `Send` button disable handling and sticky prompt bar dismissal in the webview.
+
+### Changed
+- Prepared VS Code Marketplace & Open VSX metadata (`extension/package.json`, `extension/README.md`, `extension/.vscodeignore`) and broadened website/installer docs for cross-platform VS Code (`macOS`, `Windows`, `Linux`) in addition to the standalone Apple Silicon Mac bundle.
+
 ## [0.2.1] - 2026-12-09
 
 ### Fixed

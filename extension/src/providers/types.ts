@@ -52,9 +52,18 @@ export interface StreamOptions {
   tools?: ToolDefinition[];
   cacheKey?: string;
   signal?: AbortSignal;
+  connectTimeoutMs?: number;
+  firstTokenTimeoutMs?: number;
+  idleTimeoutMs?: number;
 }
 
-export type StreamErrorCode = 'UNREACHABLE' | 'AUTH' | 'ABORTED' | 'RATE_LIMIT' | 'API_ERROR';
+export type StreamErrorCode =
+  | 'UNREACHABLE'
+  | 'AUTH'
+  | 'ABORTED'
+  | 'RATE_LIMIT'
+  | 'TIMEOUT'
+  | 'API_ERROR';
 
 export type StreamEvent =
   | { type: 'loading'; model: string }

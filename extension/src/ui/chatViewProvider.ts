@@ -129,10 +129,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readonly pendingByMessage = new Map<string, PendingMessageContext>();
   private readonly pendingApprovals = new Map<string, (decision: ApprovalDecision) => void>();
   private readonly pendingQuestions = new Map<string, (answer: string | null) => void>();
+  private readonly pendingPromptCleanups = new Set<() => void>();
   private readonly checkpointsByRun = new Map<string, AgentCheckpointManager>();
   private readonly promptMemory = new SessionPromptMemory();
   private readonly historyCompactor = new HistoryCompactor({ keepRecentTurns: 4, epochSizeTurns: 4 });
   private attachedTerminalOutput?: string;
+  private activeRunPromise?: Promise<void>;
   public readonly escalationLogs: EscalationLogEntry[] = [];
 
   constructor(
@@ -152,6 +154,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     private readonly terminalTracker?: TerminalFailureTracker,
     private readonly llamaServerProvider?: LlamaServerProvider,
     private readonly storageDir?: string,
+    private readonly outputChannel?: vscode.OutputChannel,
+    private readonly runtimeOptions?: {
+      approvalTimeoutMs?: number;
+      connectTimeoutMs?: number;
+      firstTokenTimeoutMs?: number;
+      idleTimeoutMs?: number;
+    },
   ) {
     this.selectedModel = this.readGlobalOrDefault('ollama.model', DEFAULT_LOCAL_MODEL);
     this.routeMode = this.readGlobalOrDefault<RouteMode>('routing.mode', 'auto');
@@ -164,6 +173,83 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readGlobalOrDefault<T>(key: string, fallback: T): T {
     const inspected = vscode.workspace.getConfiguration('code-y').inspect<T>(key);
     return inspected?.globalValue ?? inspected?.defaultValue ?? fallback;
+  }
+
+  private cancelActiveRun(): void {
+    this.activeAbort?.abort();
+    for (const cleanup of [...this.pendingPromptCleanups]) {
+      cleanup();
+    }
+    this.pendingPromptCleanups.clear();
+    for (const [reqId, resolve] of this.pendingApprovals.entries()) {
+      this.pendingApprovals.delete(reqId);
+      resolve('reject');
+    }
+    for (const [qId, resolve] of this.pendingQuestions.entries()) {
+      this.pendingQuestions.delete(qId);
+      resolve(null);
+    }
+  }
+
+  private waitForUserPrompt<T>(params: {
+    requestId: string;
+    messageId: string;
+    waitingText: string;
+    timeoutFallback: T;
+    abortFallback: T;
+    signal: AbortSignal;
+    registry: Map<string, (value: T) => void>;
+    onTimeoutMessage: () => void;
+    sendPrompt: () => void;
+  }): Promise<T> {
+    const timeoutMs = this.runtimeOptions?.approvalTimeoutMs ?? 120_000;
+    return new Promise<T>((resolve) => {
+      if (params.signal.aborted) {
+        resolve(params.abortFallback);
+        return;
+      }
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const finish = (value: T) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        params.signal.removeEventListener('abort', onAbort);
+        params.registry.delete(params.requestId);
+        this.pendingPromptCleanups.delete(cleanupOnStop);
+        resolve(value);
+      };
+
+      const onAbort = () => {
+        this.postMessage({ type: 'dismissPrompt', requestId: params.requestId });
+        finish(params.abortFallback);
+      };
+
+      const cleanupOnStop = () => onAbort();
+      this.pendingPromptCleanups.add(cleanupOnStop);
+      params.signal.addEventListener('abort', onAbort, { once: true });
+
+      params.registry.set(params.requestId, (val) => finish(val));
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          this.postMessage({ type: 'dismissPrompt', requestId: params.requestId });
+          params.onTimeoutMessage();
+          finish(params.timeoutFallback);
+        }, timeoutMs);
+      }
+
+      this.postMessage({ type: 'status', state: 'loading', text: params.waitingText });
+      params.sendPrompt();
+    });
+  }
+
+  private debugLog(event: string, meta?: Record<string, unknown>): void {
+    if (!this.outputChannel) {
+      return;
+    }
+    const suffix = meta ? ` ${JSON.stringify(meta)}` : '';
+    this.outputChannel.appendLine(`[${new Date().toISOString()}] ${event}${suffix}`);
   }
 
   public clearCheckpointsInMemory(): void {
@@ -405,15 +491,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         }
         case 'stop': {
-          this.activeAbort?.abort();
-          for (const [reqId, resolve] of this.pendingApprovals.entries()) {
-            resolve('reject');
-            this.pendingApprovals.delete(reqId);
-          }
-          for (const [qId, resolve] of this.pendingQuestions.entries()) {
-            resolve(null);
-            this.pendingQuestions.delete(qId);
-          }
+          this.cancelActiveRun();
           break;
         }
         case 'approvalResponse': {
@@ -623,7 +701,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private maybeWarmLocalModel(model: string): void {
     const now = Date.now();
-    if (!model || !this.ollamaOnline) {
+    if (!model || !this.ollamaOnline || this.activeAbort) {
       return;
     }
     if (model === this.lastWarmedModel && now - this.lastWarmedAt < 90_000) {
@@ -932,7 +1010,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     fromModel: string,
     failureReason: EscalationLogEntry['reason'],
     detail?: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const privacyLevel = this.getPrivacyLevel();
     const hasCloudKey = await this.secretStore.hasCloudApiKey();
     const esc = decideEscalation({
@@ -944,14 +1022,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     if (!esc.shouldEscalate) {
       this.postMessage({ type: 'status', state: 'error', text: esc.reason });
-      return;
+      return false;
     }
 
     if (esc.requiresCloudApproval) {
       const approved = await this.confirmCloudCall(esc.reason);
       if (!approved) {
         this.postMessage({ type: 'status', state: 'idle', text: 'Cloud escalation cancelled.' });
-        return;
+        return false;
       }
     }
 
@@ -972,6 +1050,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       escalatedFrom: `${fromModel} (${failureReason})`,
       allowAutoEscalation: false,
     });
+    return true;
   }
 
   private async tryHandleRenameRequest(promptText: string): Promise<boolean> {
@@ -1111,9 +1190,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     },
   ): Promise<void> {
     if (this.activeAbort) {
-      this.activeAbort.abort();
+      this.cancelActiveRun();
+      if (this.activeRunPromise) {
+        await Promise.race([
+          this.activeRunPromise.catch(() => {}),
+          new Promise<void>((r) => setTimeout(r, 300)),
+        ]);
+      }
     }
 
+    try {
     if (this.chatMode !== 'ask' && (await this.tryHandleRenameRequest(promptText))) {
       return;
     }
@@ -1153,6 +1239,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         type: 'assistantError',
         messageId: errMsgId,
         text: `${decision.reason} Click "Start Ollama" above or click "Add Key" to use a cloud model.`,
+        canRetry: true,
+        promptText,
       });
       this.postMessage({ type: 'status', state: 'error', text: decision.reason });
       return;
@@ -1205,7 +1293,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         route: decision.route,
         model: 'none',
       });
-      this.postMessage({ type: 'assistantError', messageId: errMsgId, text: msgText });
+      this.postMessage({
+        type: 'assistantError',
+        messageId: errMsgId,
+        text: msgText,
+        canRetry: true,
+        promptText,
+      });
       this.postMessage({ type: 'status', state: 'error', text: msgText });
       return;
     }
@@ -1223,6 +1317,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       includeOpenTabs: opts?.includeOpenTabs,
       mentionedFiles: opts?.mentionedFiles,
     });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const errMsgId = `err_${Date.now()}`;
+      this.postMessage({
+        type: 'assistantStart',
+        messageId: errMsgId,
+        route: this.routeMode === 'cloud' ? 'cloud' : 'local',
+        model: 'system',
+        chatMode: this.chatMode,
+      });
+      this.postMessage({
+        type: 'assistantError',
+        messageId: errMsgId,
+        text: msg || 'Request failed before starting.',
+        canRetry: true,
+        promptText,
+      });
+      this.postMessage({ type: 'status', state: 'error', text: msg });
+    }
   }
 
   private async runSingleRoute(params: {
@@ -1238,6 +1351,70 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     includeOpenTabs?: boolean;
     mentionedFiles?: string[];
   }): Promise<void> {
+    const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const abort = new AbortController();
+    this.activeAbort = abort;
+    let startedCard = false;
+    let terminalSent = false;
+    let agentCheckpoint: AgentCheckpointManager | undefined;
+    let activeModel = params.model;
+    let totalPromptTokens = 0;
+    let totalCompletionTokens = 0;
+    const touchedFiles = new Set<string>();
+
+    const checkpointExtras = () => {
+      const hasCheckpoint = Boolean(agentCheckpoint?.hasMutations());
+      if (hasCheckpoint && agentCheckpoint) {
+        this.checkpointsByRun.set(messageId, agentCheckpoint);
+      }
+      return {
+        hasCheckpoint,
+        undoDisclaimer: hasCheckpoint ? UNDO_SCOPE_DISCLAIMER : undefined,
+        externalWarnings: agentCheckpoint?.getExternalChangeWarnings(),
+      };
+    };
+
+    const ensureAssistantCard = () => {
+      if (startedCard) return;
+      startedCard = true;
+      this.postMessage({
+        type: 'assistantStart',
+        messageId,
+        route: params.route,
+        model: activeModel,
+        chatMode: this.chatMode,
+        escalatedFrom: params.escalatedFrom,
+      });
+    };
+
+    const sendTerminalDone = (payload: Record<string, unknown>) => {
+      if (terminalSent) return;
+      terminalSent = true;
+      ensureAssistantCard();
+      this.postMessage({
+        type: 'assistantDone',
+        messageId,
+        ...checkpointExtras(),
+        ...payload,
+      });
+    };
+
+    const sendTerminalError = (text: string, code: string) => {
+      if (terminalSent) return;
+      terminalSent = true;
+      ensureAssistantCard();
+      this.postMessage({
+        type: 'assistantError',
+        messageId,
+        text,
+        canRetry: code !== 'ABORTED' && code !== 'AUTH',
+        promptText: params.promptText,
+        ...checkpointExtras(),
+      });
+    };
+
+    const runWork = (async () => {
+    try {
     const activeEditor = vscode.window.activeTextEditor;
     const targetUri = activeEditor?.document.uri;
     const targetDocText = activeEditor?.document.getText();
@@ -1432,7 +1609,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       includeSelection: params.includeSelection,
       includeOpenTabs: params.includeOpenTabs,
       skipWorkspaceFiles: dedup.skipWorkspaceFiles,
-      skipActiveFileContent: dedup.skipActiveFileContent,
+      skipActiveFileContent: isEditIntentRequest(params.taskKind, params.promptText)
+        ? false
+        : dedup.skipActiveFileContent,
       unchangedMentions: dedup.unchangedMentions,
       omittedCandidatePaths,
       activeHeaderLines,
@@ -1454,7 +1633,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       budgets.numPredict = Math.max(budgets.numPredict, cfg.get<number>('performance.numPredict', 1024));
     }
 
-    const activeModel =
+    activeModel =
       params.route === 'local'
         ? resolveTieredLocalModel({
             tier: budgets.tier,
@@ -1491,17 +1670,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           : this.ollamaProvider
         : this.cloudProvider;
 
-    const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const abort = new AbortController();
-    this.activeAbort = abort;
-
     const alwaysAllowKey = `code-y.alwaysAllowEdits.${workspaceKey}`;
     const redactionTable = new Map<string, string>();
     const redactOutbound =
       this.readGlobalOrDefault<boolean>('privacy.redactOutboundSecrets', true) ||
       !this.confirmedRedactionDisable;
     const isAgentMode = this.chatMode === 'agent';
-    const agentCheckpoint =
+    agentCheckpoint =
       isAgentMode && rootPath && this.storageDir
         ? new AgentCheckpointManager(rootPath, this.storageDir, messageId)
         : undefined;
@@ -1528,20 +1703,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           await this.workspaceState.update(alwaysAllowKey, allow);
         }
       },
-      (req) =>
-        new Promise<ApprovalDecision>((resolve) => {
-          const requestId = `apr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-          this.pendingApprovals.set(requestId, resolve);
-          this.postMessage({
-            type: 'approvalRequest',
-            requestId,
-            messageId,
-            toolName: req.toolName,
-            summary: req.summary,
-            detail: req.detail,
-            allowAlwaysWorkspace: req.allowAlwaysWorkspace,
-          });
-        }),
+      async (req) => {
+        const requestId = `apr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const decision = await this.waitForUserPrompt<ApprovalDecision>({
+          requestId,
+          messageId,
+          waitingText: `Waiting for approval (${req.toolName})...`,
+          timeoutFallback: 'reject',
+          abortFallback: 'reject',
+          signal: abort.signal,
+          registry: this.pendingApprovals,
+          onTimeoutMessage: () => {
+            this.postMessage({
+              type: 'stepLog',
+              messageId,
+              text: `Approval timed out for ${req.toolName}.`,
+            });
+          },
+          sendPrompt: () => {
+            this.postMessage({
+              type: 'approvalRequest',
+              requestId,
+              messageId,
+              toolName: req.toolName,
+              summary: req.summary,
+              detail: req.detail,
+              allowAlwaysWorkspace: req.allowAlwaysWorkspace,
+            });
+          },
+        });
+        if (!abort.signal.aborted) {
+          this.postMessage({ type: 'status', state: 'running', text: `Running on ${activeModel}` });
+        }
+        return decision;
+      },
       (activity) => {
         this.postMessage({
           type: 'activity',
@@ -1556,14 +1751,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       agentCheckpoint,
     );
 
-    this.postMessage({
-      type: 'assistantStart',
+    this.debugLog('run.start', {
       messageId,
+      chatMode: this.chatMode,
       route: params.route,
       model: activeModel,
-      chatMode: this.chatMode,
-      escalatedFrom: params.escalatedFrom,
+      taskKind: params.taskKind,
+      enableTools,
+      useOllamaJsonSchema,
+      useLlamaGrammar,
+      numCtx: budgets.numCtx,
+      numPredict: budgets.numPredict,
+      approxPromptTokens: Math.round(approxPromptChars / 4),
     });
+
+    ensureAssistantCard();
     if (agentBudget) {
       this.postMessage({
         type: 'agentMeter',
@@ -1575,8 +1777,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     let fullReply = '';
     let firstTokenSeen = false;
-    let totalPromptTokens = 0;
-    let totalCompletionTokens = 0;
     let totalCachedTokens = 0;
     let totalEstimatedPromptTokens = 0;
     let totalProviderReportedPromptTokens = 0;
@@ -1587,7 +1787,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     let didContinueTruncated = false;
     let totalLatencyMs = 0;
     let lastTps: number | undefined;
-    const touchedFiles = new Set<string>();
     let sawDiagnosticRevert = false;
     let diagnosticRevertDetail = '';
     let allowThink =
@@ -1596,6 +1795,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         : false;
     let stepNumPredict = budgets.numPredict;
     let didDirectRetry = false;
+    let didToolParseRetry = false;
     let verifyRetries = 0;
     let lastVerifySignature = '';
     let stepCachedTokens = 0;
@@ -1606,7 +1806,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         ? Math.min(4, MAX_AGENT_STEPS)
         : MAX_AGENT_STEPS;
 
-    try {
       for (let step = 1; step <= stepLimit; step++) {
         if (abort.signal.aborted) {
           break;
@@ -1618,6 +1817,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             fullReply += capNotice;
             this.postMessage({ type: 'assistantDelta', messageId, text: capNotice });
             this.postMessage({ type: 'stepLog', messageId, text: gate.message });
+            sendTerminalDone({ statusText: gate.message });
             break;
           }
         }
@@ -1694,7 +1894,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
         };
 
-        const rawStepInputMessages = compactOlderToolResults(loopMessages, 2);
+        const compactedToolMsgs = compactOlderToolResults(loopMessages, 2);
+        let stepNumCtx = budgets.numCtx;
+        let stepTokenEst = countMessagesTokensExact(compactedToolMsgs, activeModel).tokens;
+        let rawStepInputMessages = compactedToolMsgs;
+        if (stepTokenEst + 384 > stepNumCtx) {
+          const maxSafeCtx = Math.min(8192, Math.max(cfg.get<number>('performance.numCtx', 4096), 6144));
+          if (stepTokenEst + 512 <= maxSafeCtx) {
+            stepNumCtx = Math.min(8192, stepTokenEst + 768);
+          } else {
+            stepNumCtx = maxSafeCtx;
+            rawStepInputMessages = compactOlderToolResults(loopMessages, 1).map((m, idx, arr) => {
+              if (idx === 0 || idx === arr.length - 1) return m;
+              if (m.content.length > 2400) {
+                return { ...m, content: `${m.content.slice(0, 2200)}\n[... trimmed to fit context window ...]` };
+              }
+              return m;
+            });
+            stepTokenEst = countMessagesTokensExact(rawStepInputMessages, activeModel).tokens;
+            if (stepTokenEst + 256 > stepNumCtx) {
+              const trimmedCharsMax = Math.max(600, (stepNumCtx - 512) * 3);
+              const lastIdx = rawStepInputMessages.length - 1;
+              if (lastIdx >= 1 && rawStepInputMessages[lastIdx].content.length > trimmedCharsMax) {
+                rawStepInputMessages = rawStepInputMessages.map((m, idx) =>
+                  idx === lastIdx
+                    ? { ...m, content: `${m.content.slice(0, trimmedCharsMax)}\n[... trimmed to fit ${stepNumCtx}-token context limit ...]` }
+                    : m,
+                );
+              }
+            }
+            this.postMessage({
+              type: 'stepLog',
+              messageId,
+              text: `Adjusted context to fit ${stepNumCtx} tokens (step ${step}).`,
+            });
+          }
+        }
         const stepInputMessages =
           params.route === 'cloud' && redactOutbound
             ? rawStepInputMessages.map((m) => ({
@@ -1706,7 +1941,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         const streamIterable = usingLlamaServer
           ? this.llamaServerProvider!.stream(stepInputMessages, {
               model: activeModel,
-              numCtx: budgets.numCtx,
+              numCtx: stepNumCtx,
               numPredict: stepNumPredict,
               temperature: useLlamaGrammar ? 0.2 : undefined,
               grammar: useLlamaGrammar ? buildEditResponseGrammar() : undefined,
@@ -1715,10 +1950,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                 : '',
               draftMax: appNumber('llamaServer.draftMax', 4),
               signal: abort.signal,
+              connectTimeoutMs: this.runtimeOptions?.connectTimeoutMs,
+              firstTokenTimeoutMs: this.runtimeOptions?.firstTokenTimeoutMs,
+              idleTimeoutMs: this.runtimeOptions?.idleTimeoutMs,
             })
           : provider.stream(stepInputMessages, {
               model: activeModel,
-              numCtx: budgets.numCtx,
+              numCtx: stepNumCtx,
               numPredict: stepNumPredict,
               temperature:
                 params.route === 'cloud' && useOutputControl
@@ -1734,8 +1972,39 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               think: params.route === 'local' ? allowThink : undefined,
               tools: enableTools ? AGENT_TOOL_DEFINITIONS : undefined,
               signal: abort.signal,
+              connectTimeoutMs: this.runtimeOptions?.connectTimeoutMs,
+              firstTokenTimeoutMs: this.runtimeOptions?.firstTokenTimeoutMs,
+              idleTimeoutMs: this.runtimeOptions?.idleTimeoutMs,
             });
+        this.debugLog('step.request', {
+          messageId,
+          step,
+          model: activeModel,
+          numCtx: stepNumCtx,
+          numPredict: stepNumPredict,
+          allowThink,
+          useOllamaJsonSchema,
+          enableTools,
+          messageCount: stepInputMessages.length,
+        });
         for await (const event of streamIterable) {
+          if (event.type !== 'delta' && event.type !== 'thinking') {
+            this.debugLog('stream.event', {
+              messageId,
+              step,
+              type: event.type,
+              ...(event.type === 'error' ? { code: event.code, message: event.message } : {}),
+              ...(event.type === 'tool_calls' ? { count: event.calls.length, names: event.calls.map((c) => c.name) } : {}),
+              ...(event.type === 'done'
+                ? {
+                    doneReason: event.doneReason,
+                    promptTokens: event.promptTokens,
+                    completionTokens: event.completionTokens,
+                    latencyMs: event.latencyMs,
+                  }
+                : {}),
+            });
+          }
           if (event.type === 'loading') {
             this.postMessage({
               type: 'status',
@@ -1827,10 +2096,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
 
         if (stepError) {
-          this.postMessage({
-            type: 'assistantError',
+          this.debugLog('stream.error', {
             messageId,
-            text: stepError.message,
+            step,
+            code: stepError.code,
+            message: stepError.message,
           });
           if (
             params.allowAutoEscalation &&
@@ -1838,6 +2108,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             this.routeMode === 'auto' &&
             step === 1
           ) {
+            sendTerminalError(stepError.message, stepError.code);
             await this.tryEscalateToCloud(
               params.promptText,
               params.taskKind,
@@ -1845,18 +2116,50 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               stepError.code === 'UNREACHABLE' ? 'local_unavailable' : 'local_error',
               stepError.message,
             );
+            return;
+          }
+          if (stepError.code === 'ABORTED') {
+            sendTerminalDone({ statusText: `${activeModel} · stopped` });
+          } else {
+            sendTerminalError(stepError.message, stepError.code);
           }
           return;
         }
 
-        if (!stepDone || abort.signal.aborted) {
+        if (abort.signal.aborted) {
           break;
+        }
+
+        if (!stepDone) {
+          sendTerminalError('Model stream ended unexpectedly without completing.', 'API_ERROR');
+          return;
         }
 
         const usedNativeTools = stepToolCalls.length > 0;
         if (!usedNativeTools && enableTools) {
           const textParsed = parseTextToolCalls(stepReply);
           stepToolCalls = textParsed.calls;
+          if (stepToolCalls.length === 0 && textParsed.malformedCount > 0) {
+            if (!didToolParseRetry && step < stepLimit) {
+              didToolParseRetry = true;
+              this.postMessage({
+                type: 'stepLog',
+                messageId,
+                text: `Malformed tool call in step ${step}; retrying once.`,
+              });
+              loopMessages.push(
+                { role: 'assistant', content: stepReply },
+                {
+                  role: 'user',
+                  content:
+                    'Your tool call JSON was malformed or missing a valid tool name. Re-emit a single valid ```tool JSON block, or answer concisely if no tool is needed.',
+                },
+              );
+              continue;
+            }
+            sendTerminalError('Agent stopped: model emitted an invalid tool call twice.', 'API_ERROR');
+            return;
+          }
         }
 
         if (isAgentMode) {
@@ -1955,30 +2258,36 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                 ? tc.arguments.options.map((o) => String(o).slice(0, 80)).slice(0, 5)
                 : undefined;
               const reqId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-              const answer = await new Promise<string | null>((resolve) => {
-                if (abort.signal.aborted) {
-                  resolve(null);
-                  return;
-                }
-                const onAbort = () => {
-                  this.pendingQuestions.delete(reqId);
-                  resolve(null);
-                };
-                abort.signal.addEventListener('abort', onAbort, { once: true });
-                this.pendingQuestions.set(reqId, (val) => {
-                  abort.signal.removeEventListener('abort', onAbort);
-                  resolve(val);
-                });
-                this.postMessage({
-                  type: 'agentQuestion',
-                  requestId: reqId,
-                  messageId,
-                  question,
-                  options,
-                });
+              const answer = await this.waitForUserPrompt<string | null>({
+                requestId: reqId,
+                messageId,
+                waitingText: 'Waiting for your reply...',
+                timeoutFallback: null,
+                abortFallback: null,
+                signal: abort.signal,
+                registry: this.pendingQuestions,
+                onTimeoutMessage: () => {
+                  this.postMessage({
+                    type: 'stepLog',
+                    messageId,
+                    text: 'Clarification request timed out.',
+                  });
+                },
+                sendPrompt: () => {
+                  this.postMessage({
+                    type: 'agentQuestion',
+                    requestId: reqId,
+                    messageId,
+                    question,
+                    options,
+                  });
+                },
               });
+              if (!abort.signal.aborted) {
+                this.postMessage({ type: 'status', state: 'running', text: `Running on ${activeModel}` });
+              }
               if (answer === null) {
-                return { ok: false, output: 'User stopped or cancelled clarification.', decision: 'rejected' as const };
+                return { ok: false, output: 'User stopped or clarification timed out.', decision: 'rejected' as const };
               }
               return { ok: true, output: `User answered: ${answer}`, decision: 'approved' as const };
             }
@@ -2219,9 +2528,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             promptText: params.promptText,
             replyText: '',
           });
-          this.postMessage({
-            type: 'assistantDone',
-            messageId,
+          sendTerminalDone({
             statusText: `${statusText} (escalating: ${validation.reason})`,
           });
           await this.tryEscalateToCloud(
@@ -2317,9 +2624,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                 promptText: params.promptText,
                 replyText: '',
               });
-              this.postMessage({
-                type: 'assistantDone',
-                messageId,
+              sendTerminalDone({
                 statusText: `${statusText} (reverted; escalating: ${autoFailureReason})`,
               });
               await this.tryEscalateToCloud(
@@ -2331,9 +2636,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               );
               return;
             }
-            this.postMessage({
-              type: 'assistantDone',
-              messageId,
+            sendTerminalDone({
               statusText: `${statusText} (auto-edit reverted: ${autoFailureDetail})`,
             });
             break;
@@ -2346,18 +2649,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             promptText: params.promptText,
             replyText: stepReply,
           });
-          const autoHasCp = Boolean(agentCheckpoint?.hasMutations());
-          if (autoHasCp && agentCheckpoint) {
-            this.checkpointsByRun.set(messageId, agentCheckpoint);
-          }
-          this.postMessage({
-            type: 'assistantDone',
-            messageId,
+          sendTerminalDone({
             statusText: `${statusText} · auto-applied`,
             saveNoteCandidate: detectDurableFactCandidate(params.promptText),
-            hasCheckpoint: autoHasCp,
-            undoDisclaimer: autoHasCp ? UNDO_SCOPE_DISCLAIMER : undefined,
-            externalWarnings: agentCheckpoint?.getExternalChangeWarnings(),
           });
           break;
         }
@@ -2393,14 +2687,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
         const saveNoteCandidate = detectDurableFactCandidate(params.promptText);
 
-        const hasCheckpoint = Boolean(agentCheckpoint?.hasMutations());
-        if (hasCheckpoint && agentCheckpoint) {
-          this.checkpointsByRun.set(messageId, agentCheckpoint);
-        }
-
-        this.postMessage({
-          type: 'assistantDone',
-          messageId,
+        sendTerminalDone({
           statusText,
           fileEdits: fileEdits.length > 0 ? fileEdits : undefined,
           codeBlocks: fileEdits.length === 0 ? validation.parsed.codeBlocks : undefined,
@@ -2410,9 +2697,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               : undefined,
           proposedCommitMessage: proposedCommitMessage || undefined,
           saveNoteCandidate,
-          hasCheckpoint,
-          undoDisclaimer: hasCheckpoint ? UNDO_SCOPE_DISCLAIMER : undefined,
-          externalWarnings: agentCheckpoint?.getExternalChangeWarnings(),
         });
         if (useHistoryCompaction && params.route === 'cloud' && !abort.signal.aborted) {
           const rawOllamaUrl = this.readGlobalOrDefault<string>('ollama.baseUrl', 'http://localhost:11434');
@@ -2425,8 +2709,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               routeMode: this.routeMode,
               localProvider: this.ollamaProvider,
               localModel: compactionModel,
+              hasForegroundActive: () => Boolean(this.activeAbort),
               hasWarmLocalModel: async () => {
-                if (!this.ollamaOnline) return false;
+                if (!this.ollamaOnline || this.activeAbort) return false;
                 try {
                   const res = await fetch(`${ollamaBaseUrl}/api/ps`, {
                     signal: AbortSignal.timeout(1000),
@@ -2443,23 +2728,35 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         break;
       }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.debugLog('run.exception', { messageId, message: errMsg });
+      sendTerminalError(errMsg || 'Unexpected error while running request.', 'API_ERROR');
     } finally {
+      this.debugLog('run.finally', {
+        messageId,
+        aborted: abort.signal.aborted,
+        terminalSent,
+        totalPromptTokens,
+        totalCompletionTokens,
+        touchedCount: touchedFiles.size,
+      });
       if (this.activeAbort === abort) {
         this.activeAbort = undefined;
       }
-      if (abort.signal.aborted) {
-        const hasCheckpoint = Boolean(agentCheckpoint?.hasMutations());
-        if (hasCheckpoint && agentCheckpoint) {
-          this.checkpointsByRun.set(messageId, agentCheckpoint);
-        }
-        this.postMessage({
-          type: 'assistantDone',
-          messageId,
-          statusText: `${activeModel} · stopped`,
-          hasCheckpoint,
-          undoDisclaimer: hasCheckpoint ? UNDO_SCOPE_DISCLAIMER : undefined,
-          externalWarnings: agentCheckpoint?.getExternalChangeWarnings(),
+      if (!terminalSent) {
+        sendTerminalDone({
+          statusText: abort.signal.aborted ? `${activeModel} · stopped` : `${activeModel} · done`,
         });
+      }
+    }
+    })();
+    this.activeRunPromise = runWork;
+    try {
+      await runWork;
+    } finally {
+      if (this.activeRunPromise === runWork) {
+        this.activeRunPromise = undefined;
       }
     }
   }
