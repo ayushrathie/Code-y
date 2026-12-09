@@ -1425,7 +1425,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           : this.chatHistory.toPromptHistory(4),
       preserveFullHistory: params.route === 'cloud' && useHistoryCompaction,
       chatMode: this.chatMode,
-      expectEdit: this.chatMode !== 'ask' && params.taskKind !== 'explain' && params.taskKind !== 'commit',
+      expectEdit: this.chatMode !== 'ask' && isEditIntentRequest(params.taskKind, params.promptText),
       editFormat: useOllamaJsonSchema ? 'json-schema' : 'search-replace',
       enableTools,
       includeActiveFile: params.includeActiveFile,
@@ -2593,10 +2593,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         </div>
         <div class="composer-actions">
           <button id="attachTerminalBtn" class="icon-only" type="button" title="Attach terminal output">&gt;_</button>
-          <label class="hard-toggle" title="Route directly to Cloud">
-            <input id="hardToggle" type="checkbox" />
-            <span>Hard</span>
-          </label>
           <button id="stopBtn" class="stop-btn hidden" type="button" title="Stop generation">Stop</button>
           <button id="sendBtn" class="send-btn" type="button" title="Send (Enter)" aria-label="Send message">
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3"/><path d="M3.5 7.5 8 3l4.5 4.5"/></svg>

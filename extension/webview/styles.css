@@ -897,3 +897,10 @@ button:disabled {
   color: var(--cy-warn);
   font-weight: 600;
 }
+
+.message.assistant {
+  background: var(--cy-surface);
+  border: 1px solid var(--cy-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
