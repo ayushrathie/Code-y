@@ -147,7 +147,7 @@ test('model tiers and inference budgets cap small tasks at 300 tokens and num_ct
     configuredNumPredict: 1024,
   });
   assert.equal(large.tier, 'quality');
-  assert.ok(large.numCtx > 4096);
+  assert.equal(large.numCtx, 4096);
   assert.equal(large.numPredict, 1024);
 
   const resolvedFast = resolveTieredLocalModel({

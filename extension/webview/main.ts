@@ -113,6 +113,7 @@ type ExtensionMessage =
     }
   | { type: 'thinkingDelta'; messageId: string; text: string }
   | { type: 'assistantDelta'; messageId: string; text: string }
+  | { type: 'assistantReplace'; messageId: string; text: string }
   | { type: 'activity'; messageId: string; activity: ActivityPayload }
   | { type: 'stepLog'; messageId: string; text: string }
   | {
@@ -154,6 +155,7 @@ type ExtensionMessage =
   | { type: 'privacyLevel'; privacyLevel: PrivacyLevel }
   | { type: 'terminalAttached'; preview: string }
   | { type: 'clipboardPasteText'; text: string }
+  | { type: 'contextBudgetHint'; show: boolean; reason?: string; usagePct?: number }
   | { type: 'historyCleared' };
 
 declare function acquireVsCodeApi(): {
@@ -189,6 +191,10 @@ const mentionPopup = document.getElementById('mentionPopup') as HTMLDivElement;
 const promptInput = document.getElementById('promptInput') as HTMLTextAreaElement;
 const sendBtn = document.getElementById('sendBtn') as HTMLButtonElement;
 const stopBtn = document.getElementById('stopBtn') as HTMLButtonElement;
+const contextHintBanner = document.getElementById('contextHintBanner') as HTMLDivElement | null;
+const contextHintText = document.getElementById('contextHintText') as HTMLSpanElement | null;
+const newChatSummaryBtn = document.getElementById('newChatSummaryBtn') as HTMLButtonElement | null;
+const dismissContextHintBtn = document.getElementById('dismissContextHintBtn') as HTMLButtonElement | null;
 
 const messageBodies = new Map<string, HTMLDivElement>();
 const messageRawText = new Map<string, string>();
@@ -865,7 +871,15 @@ stopBtn.addEventListener('click', () => vscode.postMessage({ type: 'stop' }));
 refreshBtn.addEventListener('click', () => vscode.postMessage({ type: 'refreshModels' }));
 clearBtn.addEventListener('click', () => {
   setSettingsOpen(false);
+  contextHintBanner?.classList.add('hidden');
   vscode.postMessage({ type: 'clearHistory' });
+});
+newChatSummaryBtn?.addEventListener('click', () => {
+  contextHintBanner?.classList.add('hidden');
+  vscode.postMessage({ type: 'newChatWithSummary' });
+});
+dismissContextHintBtn?.addEventListener('click', () => {
+  contextHintBanner?.classList.add('hidden');
 });
 dockRightBtn.addEventListener('click', () => {
   setSettingsOpen(false);
@@ -1157,7 +1171,22 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
       showEmptyStateIfNeeded();
       break;
     }
+    case 'contextBudgetHint': {
+      if (contextHintBanner) {
+        if (msg.show) {
+          if (contextHintText) {
+            const pctPart = typeof msg.usagePct === 'number' ? ` (${msg.usagePct}% of context)` : '';
+            contextHintText.textContent = `${msg.reason || 'Context is getting long: start a new chat'}${pctPart}`;
+          }
+          contextHintBanner.classList.remove('hidden');
+        } else {
+          contextHintBanner.classList.add('hidden');
+        }
+      }
+      break;
+    }
     case 'historyCleared': {
+      contextHintBanner?.classList.add('hidden');
       messagesEl.innerHTML = '';
       renderedCards.length = 0;
       lastUserPrompt = '';
@@ -1376,7 +1405,9 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
         const next = (messageRawText.get(msg.messageId) ?? '') + msg.text;
         messageRawText.set(msg.messageId, next);
         const visibleText = next.replace(/```tool\s*\n[\s\S]*?(?:```|$)/gi, '').trim();
-        if (visibleText.startsWith('{') && (/^\{\s*"edits"\s*:/.test(visibleText) || visibleText.length < 24)) {
+        if (visibleText.startsWith('{') && (/^\{\s*"tool"\s*:/.test(visibleText) || visibleText.length < 24)) {
+          renderMarkdownInto(body, '_Working..._');
+        } else if (visibleText.startsWith('{') && /^\{\s*"edits"\s*:/.test(visibleText)) {
           renderMarkdownInto(body, '_Drafting edits..._');
         } else {
           renderMarkdownInto(body, visibleText);
@@ -1400,6 +1431,16 @@ window.addEventListener('message', (event: MessageEvent<ExtensionMessage>) => {
             status: 'done',
           });
         }
+        scrollToBottom();
+      }
+      break;
+    }
+    case 'assistantReplace': {
+      const body = messageBodies.get(msg.messageId);
+      if (body) {
+        messageRawText.set(msg.messageId, msg.text);
+        const visibleText = msg.text.replace(/```tool\s*\n[\s\S]*?(?:```|$)/gi, '').trim();
+        renderMarkdownInto(body, visibleText);
         scrollToBottom();
       }
       break;

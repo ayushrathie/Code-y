@@ -50,15 +50,28 @@ export const AGENT_TOOL_DEFINITIONS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'edit_file',
-      description: 'Replace exact lines in a file.',
+      description: 'Replace exact existing line(s) in a workspace file using search/replace edit blocks.',
       parameters: {
         type: 'object',
         properties: {
           path: { type: 'string', description: 'Relative path.' },
-          search: { type: 'string', description: 'Exact lines to match.' },
-          replace: { type: 'string', description: 'Replacement lines.' },
+          edits: {
+            type: 'array',
+            description: 'One or more search/replace blocks matching exact existing lines.',
+            items: {
+              type: 'object',
+              properties: {
+                filePath: { type: 'string' },
+                search: { type: 'string', description: 'Exact existing lines to replace.' },
+                replace: { type: 'string', description: 'Replacement lines.' },
+              },
+              required: ['search', 'replace'],
+            },
+          },
+          search: { type: 'string', description: 'Optional single search block if edits is omitted.' },
+          replace: { type: 'string', description: 'Optional single replacement block if edits is omitted.' },
         },
-        required: ['path', 'search', 'replace'],
+        required: ['path', 'edits'],
       },
     },
   },
@@ -155,8 +168,85 @@ If calling a tool via text, emit one \`\`\`tool JSON block with real paths from 
 \`\`\`tool
 {"name": "read_file", "arguments": {"path": "<relative/path>", "startLine": 1, "endLine": 160}}
 \`\`\`
+For edit_file use "edits": [{"search": "<exact lines>", "replace": "<new lines>"}] (same as Edit mode).
 Tools: read_file, list_files, search_text, edit_file, create_file, create_folder, run_command, update_plan, ask_user. Never ask_user for read-only calls; reply clearly in Markdown when done.
 `.trim();
+
+export const AGENT_JSON_SCHEMA_TOOL_FOOTER = `
+Respond ONLY with valid JSON: {"tool": "<tool_name>", "arguments": {...}}.
+For edit_file, set arguments.path and arguments.edits = [{"search": "<exact lines>", "replace": "<new lines>"}].
+Tools: read_file, list_files, search_text, edit_file, create_file, create_folder, run_command, update_plan, ask_user, final_answer.
+Never ask_user for read-only calls. When done, respond with {"tool": "final_answer", "arguments": {"answer": "<concise Markdown reply>"}}.
+`.trim();
+
+export const AGENT_TOOL_CALL_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    tool: {
+      type: 'string',
+      enum: [
+        'read_file',
+        'list_files',
+        'search_text',
+        'edit_file',
+        'create_file',
+        'create_folder',
+        'run_command',
+        'update_plan',
+        'ask_user',
+        'final_answer',
+      ],
+    },
+    arguments: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        startLine: { type: 'integer' },
+        endLine: { type: 'integer' },
+        glob: { type: 'string' },
+        query: { type: 'string' },
+        edits: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              filePath: { type: 'string' },
+              search: { type: 'string' },
+              replace: { type: 'string' },
+            },
+            required: ['search', 'replace'],
+            additionalProperties: false,
+          },
+        },
+        search: { type: 'string' },
+        replace: { type: 'string' },
+        content: { type: 'string' },
+        cmd: { type: 'string' },
+        question: { type: 'string' },
+        options: { type: 'array', items: { type: 'string' } },
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              status: {
+                type: 'string',
+                enum: ['pending', 'in_progress', 'done', 'failed', 'skipped'],
+              },
+            },
+            required: ['title', 'status'],
+            additionalProperties: false,
+          },
+        },
+        answer: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  required: ['tool', 'arguments'],
+  additionalProperties: false,
+};
 
 const KNOWN_TOOL_NAMES = new Set([
   'read_file',
@@ -246,4 +336,52 @@ export function parseTextToolCalls(rawReply: string): {
   }
 
   return { calls, malformedCount };
+}
+
+export type StructuredAgentResponse =
+  | { kind: 'tool'; call: ToolCall }
+  | { kind: 'answer'; answer: string }
+  | { kind: 'malformed'; error: string };
+
+/**
+ * Parses Ollama JSON-schema constrained Agent responses (`{"tool": ..., "arguments": {...}}`)
+ * cleanly, supporting both `final_answer` completion and normalized tool invocations.
+ */
+export function parseStructuredAgentToolResponse(rawReply: string): StructuredAgentResponse {
+  const trimmed = rawReply.trim();
+  if (!trimmed.startsWith('{')) {
+    return { kind: 'malformed', error: 'Response is not a JSON object.' };
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { kind: 'malformed', error: 'Top-level JSON value must be an object.' };
+    }
+    const obj = parsed as Record<string, unknown>;
+    const toolName = String(obj.tool ?? obj.name ?? '').trim();
+    const rawArgs =
+      obj.arguments && typeof obj.arguments === 'object' && !Array.isArray(obj.arguments)
+        ? (obj.arguments as Record<string, unknown>)
+        : obj.args && typeof obj.args === 'object' && !Array.isArray(obj.args)
+          ? (obj.args as Record<string, unknown>)
+          : obj;
+
+    if (toolName === 'final_answer' || toolName === 'answer') {
+      const answerText = String(
+        rawArgs.answer ?? obj.answer ?? rawArgs.reply ?? obj.reply ?? rawArgs.message ?? obj.message ?? '',
+      ).trim();
+      return { kind: 'answer', answer: answerText || 'Done.' };
+    }
+
+    const tc = normalizeNativeToolCall({ name: toolName, arguments: rawArgs });
+    if (!tc) {
+      return { kind: 'malformed', error: `Unknown or invalid tool "${toolName}".` };
+    }
+    return { kind: 'tool', call: tc };
+  } catch (err) {
+    return {
+      kind: 'malformed',
+      error: err instanceof Error ? err.message : 'Invalid JSON in Agent response.',
+    };
+  }
 }

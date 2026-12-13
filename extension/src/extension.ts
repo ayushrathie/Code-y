@@ -107,7 +107,7 @@ export function activate(context: vscode.ExtensionContext): void {
         draftModelPath: readAppStringSetting('llamaServer.draftModelPath'),
         draftMax: readAppNumberSetting('llamaServer.draftMax', 4),
         cacheReuse: readAppNumberSetting('llamaServer.cacheReuse', 0),
-        numCtx: cfg.get<number>('performance.numCtx', 4096),
+        numCtx: cfg.get<number>('performance.numCtx', 6144),
         defaultModelTag: cfg.get<string>('ollama.model', DEFAULT_LOCAL_MODEL) || DEFAULT_LOCAL_MODEL,
         onBeforeStart: () =>
           stopAllOllamaModels(

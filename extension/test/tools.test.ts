@@ -9,6 +9,7 @@ import {
 } from '../src/tools/permissions';
 import {
   normalizeNativeToolCall,
+  parseStructuredAgentToolResponse,
   parseTextToolCalls,
 } from '../src/tools/toolProtocol';
 import { PermissionAuditLog } from '../src/tools/auditLog';
@@ -189,6 +190,36 @@ test('tool-protocol parser handles native calls, fenced tool fallback, and malfo
   assert.equal(parsed.calls[0].name, 'read_file');
   assert.equal(parsed.calls[0].arguments.path, 'package.json');
   assert.equal(parsed.malformedCount, 1);
+
+  // Structured Ollama Agent schema parses edit_file edits array and final_answer cleanly
+  const agentEdit = parseStructuredAgentToolResponse(
+    JSON.stringify({
+      tool: 'edit_file',
+      arguments: {
+        path: 'src/formatter.ts',
+        edits: [
+          {
+            search: 'return `${title}: ${clean.join(", ")}`;',
+            replace: 'return clean.length > 0 ? `${title}: ${clean.join(", ")}` : `${title}: (none)`;',
+          },
+        ],
+      },
+    }),
+  );
+  assert.equal(agentEdit.kind, 'tool');
+  if (agentEdit.kind === 'tool') {
+    assert.equal(agentEdit.call.name, 'edit_file');
+    assert.equal(agentEdit.call.arguments.path, 'src/formatter.ts');
+    assert.equal(Array.isArray(agentEdit.call.arguments.edits), true);
+  }
+
+  const agentAnswer = parseStructuredAgentToolResponse(
+    JSON.stringify({ tool: 'final_answer', arguments: { answer: 'Updated formatter cleanly.' } }),
+  );
+  assert.deepEqual(agentAnswer, { kind: 'answer', answer: 'Updated formatter cleanly.' });
+
+  const agentMalformed = parseStructuredAgentToolResponse('{"tool": "edit_file", "arguments": {bad');
+  assert.equal(agentMalformed.kind, 'malformed');
 });
 
 test('PermissionAuditLog persists sanitized tool call decisions', async () => {

@@ -39,7 +39,10 @@ export class AgentRunBudget {
     private readonly startedAtMs: number = Date.now(),
   ) {}
 
-  checkCanStartStep(nowMs = Date.now()):
+  checkCanStartStep(
+    nowMs = Date.now(),
+    estimatedNextPromptTokens = 0,
+  ):
     | { allowed: true }
     | { allowed: false; reason: BudgetStopReason; message: string } {
     if (this.stepsUsed >= this.caps.maxSteps) {
@@ -55,6 +58,16 @@ export class AgentRunBudget {
         allowed: false,
         reason: 'token_cap',
         message: `Stopped Agent run: reached token cap (${totalTokens.toLocaleString()} / ${this.caps.maxTokensPerRun.toLocaleString()} tok).`,
+      };
+    }
+    if (
+      estimatedNextPromptTokens > 0 &&
+      totalTokens + estimatedNextPromptTokens > this.caps.maxTokensPerRun
+    ) {
+      return {
+        allowed: false,
+        reason: 'token_cap',
+        message: `Stopped Agent run: next step (~${estimatedNextPromptTokens.toLocaleString()} tok) would exceed token cap (${totalTokens.toLocaleString()} / ${this.caps.maxTokensPerRun.toLocaleString()} tok).`,
       };
     }
     const maxMs = Math.max(1, this.caps.maxMinutesPerRun) * 60_000;
@@ -132,6 +145,6 @@ export class AgentRunBudget {
         : s.lastStepCostUsd > 0
           ? `\$${s.totalCostUsd.toFixed(4)} (step +\$${s.lastStepCostUsd.toFixed(4)}; ${this.hasUnreportedUsage ? 'estimated' : 'est. rates'})`
           : `\$${s.totalCostUsd.toFixed(4)} (${this.hasUnreportedUsage ? 'estimated' : 'est. rates'})`;
-    return `Step ${s.stepsUsed}/${s.maxSteps} · ${s.totalTokens.toLocaleString()} tok · ${costPart} · ${mm}:${ss}/${s.maxMinutesPerRun}:00`;
+    return `Step ${s.stepsUsed}/${s.maxSteps} · ${s.totalTokens.toLocaleString()}/${s.maxTokensPerRun.toLocaleString()} tok · ${costPart} · ${mm}:${ss}/${s.maxMinutesPerRun}:00`;
   }
 }

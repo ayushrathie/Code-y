@@ -203,6 +203,15 @@ export class HistoryCompactor {
   }
 
   /**
+   * Builds a deterministic carry-over summary preserving touched files, decisions,
+   * open errors, and user constraints for starting a fresh chat session.
+   */
+  buildCarryOverSummary(allMessages: ChatMessage[]): string {
+    const combinedFacts = extractPinnedFacts(allMessages, this.pinned);
+    return buildDeterministicHistorySummary(allMessages, combinedFacts, this.maxSummaryChars);
+  }
+
+  /**
    * Synchronously builds prompt history. Between epoch boundaries, `frozenEpoch.summaryMessage`
    * and retained messages remain byte-identical so prompt caching keeps hitting.
    */
@@ -263,6 +272,7 @@ export class HistoryCompactor {
     hasWarmLocalModel: () => Promise<boolean>;
     hasForegroundActive?: () => boolean;
     freeMemoryMb?: () => number;
+    numCtx?: number;
     onError?: (err: unknown) => void;
   }): Promise<boolean> {
     if (this.backgroundInFlight || params.hasForegroundActive?.()) {
@@ -317,7 +327,7 @@ export class HistoryCompactor {
           ],
           {
             model: params.localModel!,
-            numCtx: 4096,
+            numCtx: params.numCtx ?? 6144,
             numPredict: 220,
             temperature: 0,
             think: false,

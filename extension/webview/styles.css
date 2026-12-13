@@ -1125,3 +1125,28 @@ button:disabled {
   border-radius: 4px;
   font-size: 12px;
 }
+
+.context-hint-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  border: 1px solid rgba(255, 193, 7, 0.35);
+  background: rgba(255, 193, 7, 0.08);
+  border-radius: 7px;
+  font-size: 11px;
+  color: var(--cy-text);
+}
+
+.context-hint-banner.hidden {
+  display: none;
+}
+
+.context-hint-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}

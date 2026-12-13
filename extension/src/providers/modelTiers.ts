@@ -30,12 +30,9 @@ export function selectInferenceBudgets(params: {
 }): { numCtx: number; numPredict: number; tier: LocalModelTier } {
   const tier = selectLocalTier(params.prompt, params.taskKind);
 
-  // Keep num_ctx at 4096 by default; only bump when prompt actually needs more room.
-  const baseCtx = Math.min(params.configuredNumCtx || 4096, 4096);
-  const numCtx =
-    params.approxPromptTokens > 3000
-      ? Math.min(8192, Math.max(params.configuredNumCtx || 6144, params.approxPromptTokens + 1024))
-      : baseCtx;
+  // Use one fixed num_ctx across all local requests (Ask, Edit, Agent, journal) so
+  // Ollama keeps llama-server warm with its KV cache instead of reloading mid-session.
+  const numCtx = Math.max(2048, params.configuredNumCtx || 6144);
 
   const basePredict = params.configuredNumPredict || 1024;
   const needsBiggerOutput = HEAVY_BUILD_PATTERNS.some((re) => re.test(params.prompt));

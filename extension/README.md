@@ -11,13 +11,33 @@ A local-first AI coding assistant for **VS Code** (`^1.85.0`, macOS / Windows / 
 - **Three explicit chat modes:**
   - **Ask:** Questions, code explanations, and review without workspace writes.
   - **Edit:** Focused file edits applied via forgiving `SEARCH/REPLACE` matching and native diff previews.
-  - **Agent (Beta):** Opt-in tool loop with live plan checklist, step/token/time/cost caps, workspace checkpoints with one-click Undo, and approval-gated command & test runs.
+  - **Agent (Beta):** Opt-in tool loop with live plan checklist, default caps (`12` steps, `50,000` tokens, `5` minutes, `$0.25` cloud), workspace checkpoints with one-click Undo, and approval-gated command & test runs.
 - **Token Saver & Live Cost Meter:** Symbol-aware context windows, prompt-cache-friendly prefix layout, smart tool-output truncation, and background epoch compaction — with per-step and running cost display (`$0.00` for local runs; estimated/provider usage for cloud).
 - **Privacy & Safety Built In:**
   - Zero analytics or telemetry.
   - API keys stay in OS Keychain / VS Code `SecretStorage` (never written to workspace files or logs).
   - Secret redaction runs before outbound cloud requests; `.env*`, keys, and `.git/` internals are blocked by default.
   - Untrusted workspaces disable writes, commands, git actions, and workspace overrides.
+
+## Install
+
+**VS Code / VSCodium / Antigravity extension (plus local Ollama setup on macOS / Linux):**
+
+```bash
+curl -fsSL https://codey.ratheefamily.com/install.sh | bash
+```
+
+Or install directly from the Marketplace CLI (Windows / macOS / Linux):
+
+```bash
+code --install-extension code-y.code-y
+```
+
+**Standalone Apple Silicon Mac app (`Code-Y.app`, verifies SHA-256 & clears quarantine):**
+
+```bash
+curl -fsSL https://codey.ratheefamily.com/install.sh | bash -s -- --app
+```
 
 ## Quick Start
 

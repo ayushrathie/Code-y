@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.7] - 2026-12-13
+
+### Fixed & Changed
+- **Ollama JSON-schema Agent tool calls:** Constrained local Agent tool calls via `AGENT_TOOL_CALL_JSON_SCHEMA` (`tool` enum + `edits: [{search, replace}]` array for `edit_file`, matching Edit mode) while keeping tolerant fenced text fallback and retry-once behavior — eliminating unescaped-quote and extra-brace parse failures on 7B local models (`0%` malformed calls in 12-task sequence testing).
+- **Fixed local `num_ctx` & calibrated budgeting:** Standardized all local requests (`Ask`, `Edit`, `Agent`, optional journal summaries) on one fixed `num_ctx` (`6144` default) to preserve Ollama KV caches without mid-session `llama-server` reloads, calibrated pre-flight token estimation from `prompt_eval_count` (including tool schemas), added ordered middle-trimming that protects system rules/task/protocol footers, and added `CONTEXT_OVERFLOW` retry.
+- **Token-cap overshoot guard & loop control:** Reconciled default Agent token cap at `50,000` across settings/docs and checked predicted step tokens *before* each model call so runs cannot overshoot caps; added run-wide read caching, repeat-tool loop detection with clean stop summaries + Undo, deterministic metadata journal entries (`code-y.journal.modelSummaries` opt-in when idle), Edit-only `expectEdit`, mode-sanitized history, and a `"New chat with a summary"` banner on high context usage (`>= 75%`).
+
 ## [0.2.6] - 2026-12-10
 
 ### Changed

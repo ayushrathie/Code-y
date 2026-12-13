@@ -2,7 +2,7 @@
   "name": "code-y",
   "displayName": "Code-Y",
   "description": "Local-first AI coding assistant for VS Code using Ollama for local tasks and your own API key for harder tasks, with Token Saver, checkpoints, and zero telemetry.",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "publisher": "code-y",
   "author": {
     "name": "Rathee Clan"
@@ -267,10 +267,16 @@
         },
         "code-y.performance.numCtx": {
           "type": "integer",
-          "default": 4096,
+          "default": 6144,
           "minimum": 2048,
           "maximum": 32768,
-          "description": "Default context window size sent to local models (4096 default; raised automatically when needed)."
+          "description": "Fixed context window size used across all local requests (Ask, Edit, Agent, and optional journal summaries). 6144 default keeps llama-server warm without reloads."
+        },
+        "code-y.journal.modelSummaries": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Opt-in: generate journal summary lines with the currently loaded local model when idle instead of deterministic metadata summaries."
         },
         "code-y.performance.numPredict": {
           "type": "integer",

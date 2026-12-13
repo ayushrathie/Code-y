@@ -420,40 +420,72 @@ export class ToolExecutor {
       return { ok: false, output: verified.error };
     }
     const resolvedPath = verified.resolvedPath;
-    const search = typeof args.search === 'string' ? args.search : '';
-    const replace = typeof args.replace === 'string' ? args.replace : '';
-    if (!search) {
-      return { ok: false, output: 'edit_file requires a non-empty "search" string.' };
+
+    const rawEdits = Array.isArray(args.edits)
+      ? args.edits
+          .filter((item): item is { search?: unknown; replace?: unknown } => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            search: typeof item.search === 'string' ? item.search : '',
+            replace: typeof item.replace === 'string' ? item.replace : '',
+          }))
+          .filter((item) => item.search.length > 0)
+      : [];
+    const fallbackSearch = typeof args.search === 'string' ? args.search : '';
+    const fallbackReplace = typeof args.replace === 'string' ? args.replace : '';
+    const blocks =
+      rawEdits.length > 0
+        ? rawEdits
+        : fallbackSearch
+          ? [{ search: fallbackSearch, replace: fallbackReplace }]
+          : [];
+
+    if (blocks.length === 0) {
+      return { ok: false, output: 'edit_file requires "edits": [{"search": ..., "replace": ...}] with non-empty search text.' };
     }
 
     try {
       await this.checkpoint?.recordFileBeforeWrite(relPath);
       const targetUri = vscode.Uri.file(resolvedPath);
       const doc = await vscode.workspace.openTextDocument(targetUri);
-      const currentText = doc.getText();
-      const restored = restoreRedactedInEditBlock(
-        { search, replace },
-        this.secretTable ?? new Map<string, string>(),
-        currentText,
-      );
-      if (!restored.ok) {
-        return { ok: false, output: restored.reason };
+      const originalText = doc.getText();
+      const eolStr = originalText.includes('\r\n') ? '\r\n' : '\n';
+      let workingText = originalText.replace(/\r\n/g, '\n');
+      const strategies: string[] = [];
+
+      for (const block of blocks) {
+        const restored = restoreRedactedInEditBlock(
+          block,
+          this.secretTable ?? new Map<string, string>(),
+          originalText,
+        );
+        if (!restored.ok) {
+          return { ok: false, output: restored.reason };
+        }
+        const matched = matchSearchBlock(workingText, {
+          search: restored.search,
+          replace: restored.replace,
+        });
+        if (!matched) {
+          return { ok: false, output: 'SEARCH lines did not match the document.' };
+        }
+        const docLines = workingText.split('\n');
+        docLines.splice(
+          matched.startLine,
+          matched.endLine - matched.startLine,
+          ...matched.replacementLines,
+        );
+        workingText = docLines.join('\n');
+        strategies.push(matched.strategy);
       }
 
+      const finalLines = workingText.split('\n');
+      const originalLines = originalText.replace(/\r\n/g, '\n').split('\n');
       const beforeErrors = readUriErrorMessages(targetUri);
-      const matched = matchSearchBlock(currentText, {
-        search: restored.search,
-        replace: restored.replace,
-      });
-      if (!matched) {
-        return { ok: false, output: 'SEARCH lines did not match the document.' };
-      }
-
       const ok = await applyWithLiveVisualization({
         targetUri,
-        startLine: matched.startLine,
-        endLineExclusive: matched.endLine,
-        replacementLines: matched.replacementLines,
+        startLine: 0,
+        endLineExclusive: originalLines.length,
+        replacementLines: eolStr === '\r\n' ? finalLines : finalLines,
         signal: this.signal,
       });
       if (!ok) {
@@ -461,7 +493,7 @@ export class ToolExecutor {
       }
       const diagCheck = await revertIfNewDiagnostics({
         targetUri,
-        originalText: currentText,
+        originalText,
         beforeErrors,
       });
       if (diagCheck.reverted) {
@@ -473,7 +505,7 @@ export class ToolExecutor {
       }
       return {
         ok: true,
-        output: `Applied edit to ${relPath} (strategy: ${matched.strategy}; undoable with Cmd+Z).`,
+        output: `Applied ${blocks.length} edit(s) to ${relPath} (strategy: ${strategies.join(',')}; undoable with Cmd+Z).`,
         touchedFile: relPath,
         mutated: true,
       };

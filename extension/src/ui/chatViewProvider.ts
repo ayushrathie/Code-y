@@ -33,10 +33,14 @@ import { SecretStore } from '../secrets/secretStore';
 import { ChatMessage, ComputeProvider, ModelInfo, ToolCall } from '../providers/types';
 import { buildMessages, gatherEditorContext } from '../context/contextBuilder';
 import {
-  compactOlderToolResults,
   SessionPromptMemory,
   stripToolCallBlocksForDisplay,
 } from '../context/promptMemory';
+import {
+  budgetPromptMessages,
+  estimateToolSchemaTokens,
+  sanitizeHistoryForMode,
+} from '../context/promptBudget';
 import { parseModelResponse, SearchReplaceBlock } from '../edits/parser';
 import {
   buildEditResponseGrammar,
@@ -92,7 +96,13 @@ import {
   PermissionMode,
 } from '../tools/permissions';
 import { ApprovalDecision, ToolExecutor } from '../tools/toolExecutor';
-import { AGENT_TOOL_DEFINITIONS, MAX_AGENT_STEPS, parseTextToolCalls } from '../tools/toolProtocol';
+import {
+  AGENT_TOOL_CALL_JSON_SCHEMA,
+  AGENT_TOOL_DEFINITIONS,
+  MAX_AGENT_STEPS,
+  parseStructuredAgentToolResponse,
+  parseTextToolCalls,
+} from '../tools/toolProtocol';
 
 const WEB_PAGE_HINT_RE = /\b(web\s*page|landing\s*page|webpage|homepage|website)\b/i;
 const WEB_PAGE_CANDIDATES = [
@@ -200,6 +210,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readonly historyCompactor = new HistoryCompactor({ keepRecentTurns: 4, epochSizeTurns: 4 });
   private attachedTerminalOutput?: string;
   private activeRunPromise?: Promise<void>;
+  private lastLocalNumCtx = 6144;
+  private readonly promptCalibrationByModel = new Map<string, number>();
   public readonly escalationLogs: EscalationLogEntry[] = [];
 
   constructor(
@@ -267,11 +279,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.pendingPromptCleanups.clear();
     for (const [reqId, resolve] of this.pendingApprovals.entries()) {
       this.pendingApprovals.delete(reqId);
+      this.postMessage({ type: 'dismissPrompt', requestId: reqId });
       resolve('reject');
     }
     for (const [qId, resolve] of this.pendingQuestions.entries()) {
       this.pendingQuestions.delete(qId);
+      this.postMessage({ type: 'dismissPrompt', requestId: qId });
       resolve(null);
+    }
+  }
+
+  private prunePendingByMessage(maxKeep = 20): void {
+    while (this.pendingByMessage.size > maxKeep) {
+      const oldestKey = this.pendingByMessage.keys().next().value;
+      if (!oldestKey) break;
+      this.pendingByMessage.delete(oldestKey);
     }
   }
 
@@ -499,8 +521,59 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'clearHistory': {
           this.promptMemory.reset();
           this.historyCompactor.reset();
+          this.pendingByMessage.clear();
           await this.chatHistory.clear(this.getWorkspaceKey());
+          this.postMessage({ type: 'contextBudgetHint', show: false });
           this.postMessage({ type: 'historyCleared' });
+          break;
+        }
+        case 'newChatWithSummary': {
+          if (this.activeAbort) {
+            this.cancelActiveRun();
+            if (this.activeRunPromise) {
+              await Promise.race([
+                this.activeRunPromise.catch(() => {}),
+                new Promise<void>((r) => setTimeout(r, 300)),
+              ]);
+            }
+          }
+          const workspaceKey = this.getWorkspaceKey();
+          await this.chatHistory.load(workspaceKey);
+          const allMsgs = this.chatHistory.toAllMessages();
+          const summary =
+            allMsgs.length > 0 ? this.historyCompactor.buildCarryOverSummary(allMsgs) : '';
+          this.promptMemory.reset();
+          this.historyCompactor.reset();
+          this.pendingByMessage.clear();
+          await this.chatHistory.clear(workspaceKey);
+          this.postMessage({ type: 'contextBudgetHint', show: false });
+          this.postMessage({ type: 'historyCleared' });
+          if (summary) {
+            const summaryId = `sum_${Date.now()}`;
+            const carryText = `**Session Summary (carried over)**\n\n${summary}`;
+            await this.chatHistory.append(workspaceKey, {
+              id: summaryId,
+              role: 'assistant',
+              text: carryText,
+              chatMode: this.chatMode,
+              route: 'local',
+              model: 'session-summary',
+              statusText: 'Carry-over summary',
+            });
+            this.postMessage({
+              type: 'assistantStart',
+              messageId: summaryId,
+              route: 'local',
+              model: 'session-summary',
+              chatMode: this.chatMode,
+            });
+            this.postMessage({ type: 'assistantDelta', messageId: summaryId, text: carryText });
+            this.postMessage({
+              type: 'assistantDone',
+              messageId: summaryId,
+              statusText: 'Carry-over summary ready',
+            });
+          }
           break;
         }
         case 'attachTerminal': {
@@ -756,6 +829,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const selectionListener = vscode.window.onDidChangeTextEditorSelection(() => {
       void this.pushContextState();
     });
+    const docChangeListener = vscode.workspace.onDidChangeTextDocument?.((e) => {
+      if (e.document?.uri?.scheme === 'file') {
+        this.promptMemory.invalidateFile(vscode.workspace.asRelativePath(e.document.uri));
+      }
+    });
+    const docSaveListener = vscode.workspace.onDidSaveTextDocument?.((doc) => {
+      if (doc?.uri?.scheme === 'file') {
+        this.promptMemory.invalidateFile(vscode.workspace.asRelativePath(doc.uri));
+      }
+    });
+    const renameListener = vscode.workspace.onDidRenameFiles?.((e) => {
+      for (const f of e.files) {
+        this.promptMemory.invalidateFile(vscode.workspace.asRelativePath(f.oldUri));
+        this.promptMemory.invalidateFile(vscode.workspace.asRelativePath(f.newUri));
+      }
+    });
+    const deleteListener = vscode.workspace.onDidDeleteFiles?.((e) => {
+      for (const f of e.files) {
+        this.promptMemory.invalidateFile(vscode.workspace.asRelativePath(f));
+      }
+    });
 
     webviewView.onDidChangeVisibility(() => {
       if (webviewView.visible) {
@@ -773,6 +867,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     webviewView.onDidDispose(() => {
       contextListener.dispose();
       selectionListener.dispose();
+      docChangeListener?.dispose();
+      docSaveListener?.dispose();
+      renameListener?.dispose();
+      deleteListener?.dispose();
       if (this.refreshTimer) {
         clearInterval(this.refreshTimer);
       }
@@ -913,20 +1011,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return choice === 'Allow Once';
   }
 
+  private buildDeterministicJournalSummary(params: {
+    filesTouched: string[];
+    outcome: 'accepted' | 'rejected' | 'escalated';
+    promptText: string;
+  }): string {
+    const outcomeLabel =
+      params.outcome === 'accepted'
+        ? 'Applied'
+        : params.outcome === 'escalated'
+          ? 'Escalated'
+          : 'Rejected';
+    const fileLabel = params.filesTouched.length > 0 ? params.filesTouched.slice(0, 3).join(', ') : 'chat';
+    const firstWords = params.promptText.replace(/\s+/g, ' ').trim().split(' ').slice(0, 10).join(' ');
+    return sanitizeJournalLine(`${outcomeLabel} (${this.chatMode}) ${fileLabel}: ${firstWords}`, 25);
+  }
+
   private async summarizeTaskWithLocalModel(
     promptText: string,
     replyText: string,
     filesTouched: string[],
   ): Promise<string | undefined> {
-    const cfg = vscode.workspace.getConfiguration('code-y');
-    const fastModel = cfg.get<string>('models.fast', '');
-    const model =
-      (fastModel && this.cachedModels.some((m) => m.id === fastModel) ? fastModel : '') ||
-      this.selectedModel ||
-      this.cachedModels[0]?.id;
-    if (!model || !this.ollamaOnline) {
+    // Only run when opt-in, idle (never during a foreground run), and using the already-loaded
+    // model + fixed num_ctx (never swap to models.fast mid-session).
+    if (this.activeAbort || !this.ollamaOnline) {
       return undefined;
     }
+    const model =
+      this.lastLoadedLocalModel ||
+      this.selectedModel ||
+      this.cachedModels[0]?.id;
+    if (!model) {
+      return undefined;
+    }
+    const fixedNumCtx = this.lastLocalNumCtx || this.readGlobalOrDefault<number>('performance.numCtx', 6144);
 
     try {
       let summary = '';
@@ -942,7 +1060,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             content: `Files: ${filesTouched.join(', ') || 'none'}\nTask: ${promptText.slice(0, 300)}\nChange:\n${replyText.slice(0, 500)}`,
           },
         ],
-        { model, numPredict: 64, numCtx: 2048, temperature: 0.1, think: false },
+        { model, numPredict: 64, numCtx: fixedNumCtx, temperature: 0.1, think: false },
       )) {
         if (ev.type === 'delta') {
           summary += ev.text;
@@ -961,21 +1079,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     promptText: string;
     replyText: string;
   }): Promise<void> {
-    let summary: string | undefined;
-    if (params.outcome === 'accepted') {
-      summary = await this.summarizeTaskWithLocalModel(
+    let summary = this.buildDeterministicJournalSummary({
+      filesTouched: params.filesTouched,
+      outcome: params.outcome,
+      promptText: params.promptText,
+    });
+    const useModelSummary = this.readGlobalOrDefault<boolean>('journal.modelSummaries', false);
+    if (params.outcome === 'accepted' && useModelSummary && !this.activeAbort && this.ollamaOnline) {
+      const modelLine = await this.summarizeTaskWithLocalModel(
         params.promptText,
         params.replyText,
         params.filesTouched,
       );
-      if (!summary) {
-        return; // Skip silently when no local model is available
+      if (modelLine) {
+        summary = modelLine;
       }
-    } else {
-      summary = sanitizeJournalLine(
-        `${params.outcome === 'escalated' ? 'Escalated' : 'Rejected'}: ${params.promptText}`,
-        25,
-      );
     }
 
     await this.taskJournal.addEntry({
@@ -1577,14 +1695,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.chatMode !== 'ask' &&
       (this.chatMode === 'agent' ||
         (params.taskKind !== 'commit' && params.taskKind !== 'explain' && needsWorkspaceTools));
-    const dedup = this.promptMemory.checkAndRemember({
-      workspaceFiles: contextSnapshot.workspaceFiles,
-      activeFilePath: params.includeActiveFile === false ? undefined : contextSnapshot.activeFilePath,
-      windowStartLine: contextSnapshot.windowStartLine,
-      windowEndLine: contextSnapshot.windowEndLine,
-      windowedCode: params.includeActiveFile === false ? undefined : contextSnapshot.windowedCode,
-      mentionedFiles: contextSnapshot.mentionedFiles,
-    });
 
     const cfg = vscode.workspace.getConfiguration('code-y');
     const appBool = (key: string, fallback: boolean): boolean => {
@@ -1619,6 +1729,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       isEditIntentRequest(params.taskKind, params.promptText);
 
     const useOllamaJsonSchema = isDirectLocalEdit && !usingLlamaServer;
+    const useOllamaAgentSchema = params.route === 'local' && enableTools && !usingLlamaServer;
     const useLlamaGrammar =
       isDirectLocalEdit && usingLlamaServer && appBool('llamaServer.useGrammar', true);
 
@@ -1717,40 +1828,67 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ).tokens + 300,
     );
 
+    const rawRetainedHistory =
+      params.route === 'cloud' && useHistoryCompaction
+        ? this.historyCompactor.getHistoryMessages(this.chatHistory.toAllMessages(params.userMessageId))
+        : this.chatHistory.toPromptHistoryExcluding(params.userMessageId, 10);
+    const sanitizedHistory = sanitizeHistoryForMode(rawRetainedHistory, this.chatMode);
+
+    if (params.route === 'cloud') {
+      this.promptMemory.syncEpoch(this.historyCompactor.getFrozenEpochCoveredCount());
+    }
+    const dedup =
+      params.route === 'cloud'
+        ? this.promptMemory.checkAndRemember({
+            workspaceFiles: contextSnapshot.workspaceFiles,
+            activeFilePath: params.includeActiveFile === false ? undefined : contextSnapshot.activeFilePath,
+            windowStartLine: contextSnapshot.windowStartLine,
+            windowEndLine: contextSnapshot.windowEndLine,
+            windowedCode: params.includeActiveFile === false ? undefined : contextSnapshot.windowedCode,
+            mentionedFiles: contextSnapshot.mentionedFiles,
+            retainedHistory: sanitizedHistory,
+          })
+        : {
+            skipWorkspaceFiles: false,
+            skipActiveFileContent: false,
+            unchangedMentions: new Set<string>(),
+            stats: { workspaceDeduplicated: false, activeFileDeduplicated: false, estimatedTokensSaved: 0 },
+          };
+
     const loopMessages = buildMessages({
       userPrompt: params.promptText,
       context: plannedContext,
       journalSummaryBlock,
       projectNotesBlock,
       terminalOutput: params.terminalOutput,
-      history:
-        params.route === 'cloud' && useHistoryCompaction
-          ? this.historyCompactor.getHistoryMessages(this.chatHistory.toAllMessages(params.userMessageId))
-          : this.chatHistory.toPromptHistoryExcluding(params.userMessageId, 10),
-      preserveFullHistory: params.route === 'cloud' && useHistoryCompaction,
+      history: sanitizedHistory,
+      preserveFullHistory: true,
       chatMode: this.chatMode,
-      expectEdit: this.chatMode !== 'ask' && isEditIntentRequest(params.taskKind, params.promptText),
+      expectEdit: this.chatMode === 'edit' && isEditIntentRequest(params.taskKind, params.promptText),
       editFormat: useOllamaJsonSchema ? 'json-schema' : 'search-replace',
       enableTools,
+      agentToolFormat: useOllamaAgentSchema ? 'json-schema' : 'text',
       includeActiveFile: params.includeActiveFile,
       includeSelection: params.includeSelection,
       includeOpenTabs: params.includeOpenTabs,
       skipWorkspaceFiles: dedup.skipWorkspaceFiles,
-      skipActiveFileContent: isEditIntentRequest(params.taskKind, params.promptText)
-        ? false
-        : dedup.skipActiveFileContent,
+      skipActiveFileContent:
+        this.chatMode !== 'ask' && isEditIntentRequest(params.taskKind, params.promptText)
+          ? false
+          : dedup.skipActiveFileContent,
       unchangedMentions: dedup.unchangedMentions,
       omittedCandidatePaths,
       activeHeaderLines,
       truncateTerminalOutput: useToolOutputTruncation,
     });
 
+    const configuredNumCtx = this.readGlobalOrDefault<number>('performance.numCtx', 6144);
     const approxPromptChars = loopMessages.reduce((s, m) => s + m.content.length, 0);
     const budgets = selectInferenceBudgets({
       prompt: params.promptText,
       taskKind: params.taskKind,
       approxPromptTokens: Math.round(approxPromptChars / 4),
-      configuredNumCtx: cfg.get<number>('performance.numCtx', 4096),
+      configuredNumCtx,
       configuredNumPredict: cfg.get<number>('performance.numPredict', 1024),
     });
 
@@ -1758,10 +1896,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       budgets.numPredict = plannerBudget.maxOutputTokens;
     } else if (this.chatMode === 'agent') {
       budgets.numPredict = Math.max(budgets.numPredict, cfg.get<number>('performance.numPredict', 1024));
-      // Keep steady 6144 Agent context budget by default (unless user sets higher numCtx)
-      // so 16 GB Macs preserve KV cache without pushing Ollama into memory swap.
-      const configuredCtx = cfg.get<number>('performance.numCtx', 4096);
-      budgets.numCtx = Math.min(8192, Math.max(budgets.numCtx, configuredCtx, 6144));
+    }
+    if (params.route === 'local') {
+      // Strictly keep ONE fixed num_ctx across all local requests (Ask, Edit, Agent, Journal)
+      budgets.numCtx = configuredNumCtx;
+      this.lastLocalNumCtx = configuredNumCtx;
     }
 
     activeModel =
@@ -1921,7 +2060,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     let sawDiagnosticRevert = false;
     let diagnosticRevertDetail = '';
     let allowThink =
-      params.route === 'local' && !useOllamaJsonSchema && !useLlamaGrammar
+      params.route === 'local' && !useOllamaJsonSchema && !useOllamaAgentSchema && !useLlamaGrammar
         ? cfg.get<boolean>('ollama.think', false)
         : false;
     let stepNumPredict = budgets.numPredict;
@@ -1931,31 +2070,63 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     let lastVerifySignature = '';
     let stepCachedTokens = 0;
     let stepHadProviderUsage = false;
+    let didContextOverflowRetry = false;
+    let forceNextShrink = false;
+    let maxBudgetExceeded = false;
+    const configuredMaxSteps = agentBudget ? Math.max(1, agentBudget.snapshot().maxSteps) : MAX_AGENT_STEPS;
     const stepLimit = agentBudget
-      ? Math.max(1, agentBudget.snapshot().maxSteps + 3)
+      ? configuredMaxSteps
       : params.route === 'local'
         ? Math.min(4, MAX_AGENT_STEPS)
         : MAX_AGENT_STEPS;
+    const maxLoopIters = agentBudget ? stepLimit + 1 : stepLimit;
     const seenReadCallsInRun = new Map<string, string>();
-    let compactedLoopHistory = false;
+    const toolResultRepeatCounts = new Map<string, number>();
 
-      for (let step = 1; step <= stepLimit; step++) {
+    const finishWithAgentSummary = async (headline: string) => {
+      const touchedList = Array.from(touchedFiles);
+      const summaryLines = [
+        `\n\n> **${headline}**`,
+        agentBudget
+          ? `- Steps used: ${agentBudget.snapshot().stepsUsed}/${agentBudget.snapshot().maxSteps}`
+          : '',
+        `- Files modified: ${touchedList.length > 0 ? touchedList.join(', ') : 'none'}`,
+        touchedList.length > 0 || agentCheckpoint?.hasMutations()
+          ? '- Workspace edits from this run can be reverted with **Undo all Agent edits** below.'
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      fullReply += summaryLines;
+      this.postMessage({ type: 'assistantDelta', messageId, text: summaryLines });
+      this.postMessage({ type: 'stepLog', messageId, text: headline });
+      await this.chatHistory.append(workspaceKey, {
+        id: messageId,
+        role: 'assistant',
+        text: stripToolCallBlocksForDisplay(fullReply),
+        chatMode: this.chatMode,
+        route: params.route,
+        model: activeModel,
+        escalatedFrom: params.escalatedFrom,
+        statusText: headline,
+      });
+      sendTerminalDone({ statusText: headline });
+    };
+
+      for (let step = 1; step <= maxLoopIters; step++) {
         if (abort.signal.aborted) {
           break;
         }
         if (agentBudget) {
           const gate = agentBudget.checkCanStartStep();
           if (!gate.allowed) {
-            const capNotice = `\n\n> ${gate.message}`;
-            fullReply += capNotice;
-            this.postMessage({ type: 'assistantDelta', messageId, text: capNotice });
-            this.postMessage({ type: 'stepLog', messageId, text: gate.message });
-            sendTerminalDone({ statusText: gate.message });
+            await finishWithAgentSummary(gate.message);
             break;
           }
         }
         stepCachedTokens = 0;
         stepHadProviderUsage = false;
+        const prevFullReplyLen = fullReply.length;
         if (agentBudget && step > 1) {
           const snap = agentBudget.snapshot();
           this.postMessage({
@@ -2041,45 +2212,48 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
         };
 
-        // Keep prior loopMessages byte-identical whenever they fit stepNumCtx so Ollama's KV prefix cache
-        // hits across every step; compact older tool results only on actual context overflow.
-        let stepNumCtx = budgets.numCtx;
-        let rawStepInputMessages = loopMessages;
-        let stepTokenEst = countMessagesTokensExact(rawStepInputMessages, activeModel).tokens;
-        if (stepTokenEst + 384 > stepNumCtx) {
-          compactedLoopHistory = true;
-          rawStepInputMessages = compactOlderToolResults(loopMessages, 2);
-          stepTokenEst = countMessagesTokensExact(rawStepInputMessages, activeModel).tokens;
-          if (stepTokenEst + 384 > stepNumCtx) {
-            const maxSafeCtx = Math.max(stepNumCtx, Math.min(12288, stepTokenEst + 768));
-            if (maxSafeCtx > stepNumCtx && stepTokenEst + 512 <= maxSafeCtx) {
-              stepNumCtx = maxSafeCtx;
-            } else {
-              rawStepInputMessages = compactOlderToolResults(loopMessages, 1).map((m, idx, arr) => {
-                if (idx === 0 || idx === arr.length - 1) return m;
-                if (m.content.length > 2400) {
-                  return { ...m, content: `${m.content.slice(0, 2200)}\n[... trimmed to fit context window ...]` };
-                }
-                return m;
-              });
-              stepTokenEst = countMessagesTokensExact(rawStepInputMessages, activeModel).tokens;
-              if (stepTokenEst + 256 > stepNumCtx) {
-                const trimmedCharsMax = Math.max(600, (stepNumCtx - 512) * 3);
-                const lastIdx = rawStepInputMessages.length - 1;
-                if (lastIdx >= 1 && rawStepInputMessages[lastIdx].content.length > trimmedCharsMax) {
-                  rawStepInputMessages = rawStepInputMessages.map((m, idx) =>
-                    idx === lastIdx
-                      ? { ...m, content: `${m.content.slice(0, trimmedCharsMax)}\n[... trimmed to fit ${stepNumCtx}-token context limit ...]` }
-                      : m,
-                  );
-                }
-              }
-              this.postMessage({
-                type: 'stepLog',
-                messageId,
-                text: `Adjusted context to fit ${stepNumCtx} tokens (step ${step}).`,
-              });
-            }
+        // Keep ONE fixed numCtx for local requests and stay strictly below 85% of numCtx pre-flight.
+        // Return loopMessages byte-identical whenever they fit so Ollama's KV prefix cache hits;
+        // shrink only in ordered priority (older tools -> older history -> middle context), never Task/rules.
+        const stepNumCtx = budgets.numCtx;
+        const stepTools = enableTools ? AGENT_TOOL_DEFINITIONS : undefined;
+        const calibration =
+          params.route === 'local'
+            ? (this.promptCalibrationByModel.get(activeModel) ?? 1.0)
+            : 1.0;
+        const budgetResult = budgetPromptMessages({
+          messages: loopMessages,
+          modelId: activeModel,
+          numCtx: stepNumCtx,
+          numPredict: stepNumPredict,
+          tools: stepTools,
+          route: params.route,
+          calibrationFactor: calibration,
+          forceAggressiveShrink: forceNextShrink,
+        });
+        forceNextShrink = false;
+        const rawStepInputMessages = budgetResult.messages;
+        if (budgetResult.isLongContext) {
+          maxBudgetExceeded = true;
+          this.postMessage({
+            type: 'contextBudgetHint',
+            show: true,
+            usagePct: Math.round(budgetResult.usageRatio * 100),
+            reason: 'Context is getting long: start a new chat',
+          });
+        }
+        if (budgetResult.shrunk) {
+          this.postMessage({
+            type: 'stepLog',
+            messageId,
+            text: `Trimmed older context (${budgetResult.estimatedTokens} est tok) to fit ${stepNumCtx}-token limit (step ${step}).`,
+          });
+        }
+        if (agentBudget) {
+          const preCallGate = agentBudget.checkCanStartStep(Date.now(), budgetResult.estimatedTokens);
+          if (!preCallGate.allowed) {
+            await finishWithAgentSummary(preCallGate.message);
+            break;
           }
         }
         const stepInputMessages =
@@ -2113,10 +2287,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               temperature:
                 params.route === 'cloud' && useOutputControl
                   ? 0
-                  : useOllamaJsonSchema
+                  : useOllamaJsonSchema || useOllamaAgentSchema
                     ? 0.2
                     : undefined,
-              format: useOllamaJsonSchema ? SEARCH_REPLACE_JSON_SCHEMA : undefined,
+              format: useOllamaAgentSchema
+                ? AGENT_TOOL_CALL_JSON_SCHEMA
+                : useOllamaJsonSchema
+                  ? SEARCH_REPLACE_JSON_SCHEMA
+                  : undefined,
               cacheKey:
                 params.route === 'cloud' && usePromptCacheParams
                   ? `${workspaceKey}:${plannerBudget.taskClass}`
@@ -2203,10 +2381,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             }
             stepDone = true;
             stepDoneReason = event.doneReason;
-            const approxPrompt = Math.max(
-              1,
-              countMessagesTokensExact(stepInputMessages, activeModel).tokens,
-            );
+            const unscaledMsgTokens = countMessagesTokensExact(rawStepInputMessages, activeModel).tokens;
+            const unscaledWithTools =
+              unscaledMsgTokens + (stepTools ? estimateToolSchemaTokens(stepTools, activeModel) : 0);
+            const ollamaTruncated =
+              event.promptTokens !== undefined && event.promptTokens >= stepNumCtx;
+
+            if (ollamaTruncated) {
+              stepError = {
+                code: 'CONTEXT_OVERFLOW',
+                message: `Prompt reached ${stepNumCtx}-token context limit (prompt_eval_count=${event.promptTokens}).`,
+              };
+              const bumpedCal = Math.min(1.6, Math.max(calibration, 1.35));
+              this.promptCalibrationByModel.set(activeModel, bumpedCal);
+              continue;
+            }
+
+            if (params.route === 'local' && event.promptTokens !== undefined && unscaledWithTools > 0) {
+              const observedRatio = Math.min(1.6, Math.max(1.0, event.promptTokens / unscaledWithTools));
+              this.promptCalibrationByModel.set(activeModel, observedRatio);
+            }
+            if (
+              (event.promptTokens !== undefined && event.promptTokens >= Math.floor(stepNumCtx * 0.75)) ||
+              maxBudgetExceeded
+            ) {
+              const pct = event.promptTokens !== undefined
+                ? Math.round((event.promptTokens / Math.max(1, stepNumCtx)) * 100)
+                : Math.round(budgetResult.usageRatio * 100);
+              this.postMessage({
+                type: 'contextBudgetHint',
+                show: true,
+                usagePct: pct,
+                reason: 'Context is getting long: start a new chat',
+              });
+            }
+
+            const approxPrompt = Math.max(1, unscaledWithTools);
             const stepPromptTok = event.promptTokens ?? approxPrompt;
             const stepCompTok =
               event.completionTokens ?? Math.max(1, countTextTokensExact(stepReply, activeModel).tokens);
@@ -2245,6 +2455,38 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           } else if (event.type === 'error') {
             stepError = { code: event.code, message: event.message };
           }
+        }
+
+        if (stepError?.code === 'CONTEXT_OVERFLOW') {
+          this.debugLog('context.overflow', {
+            messageId,
+            step,
+            numCtx: stepNumCtx,
+            message: stepError.message,
+          });
+          if (!didContextOverflowRetry) {
+            didContextOverflowRetry = true;
+            forceNextShrink = true;
+            fullReply = fullReply.slice(0, prevFullReplyLen);
+            this.postMessage({
+              type: 'stepLog',
+              messageId,
+              text: `${stepError.message} Retrying once with smaller prompt.`,
+            });
+            step--;
+            continue;
+          }
+          this.postMessage({
+            type: 'contextBudgetHint',
+            show: true,
+            usagePct: 100,
+            reason: 'Prompt overflowed context window: start a new chat',
+          });
+          sendTerminalError(
+            `${stepError.message} Even after shrinking context, the prompt is too large. Click "New chat with a summary" to continue cleanly.`,
+            'API_ERROR',
+          );
+          return;
         }
 
         if (stepError) {
@@ -2288,26 +2530,74 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
 
         const usedNativeTools = stepToolCalls.length > 0;
+        let rawStepContentForLoop = stepReply;
         if (!usedNativeTools && enableTools) {
-          const textParsed = parseTextToolCalls(stepReply);
-          stepToolCalls = textParsed.calls;
-          if (stepToolCalls.length === 0 && textParsed.malformedCount > 0) {
+          let malformedCount = 0;
+          const trimmedReply = stepReply.trim();
+          if (useOllamaAgentSchema || trimmedReply.startsWith('{')) {
+            const structured = parseStructuredAgentToolResponse(stepReply);
+            if (structured.kind === 'answer') {
+              stepReply = structured.answer;
+              fullReply = `${fullReply.slice(0, prevFullReplyLen)}${structured.answer}`;
+              this.postMessage({
+                type: 'assistantReplace',
+                messageId,
+                text: stripToolCallBlocksForDisplay(fullReply),
+              });
+              stepToolCalls = [];
+            } else if (structured.kind === 'tool') {
+              stepToolCalls = [structured.call];
+              fullReply = fullReply.slice(0, prevFullReplyLen);
+              this.postMessage({
+                type: 'assistantReplace',
+                messageId,
+                text: stripToolCallBlocksForDisplay(fullReply),
+              });
+            } else {
+              const fallbackParsed = parseTextToolCalls(stepReply);
+              stepToolCalls = fallbackParsed.calls;
+              malformedCount =
+                stepToolCalls.length === 0
+                  ? Math.max(fallbackParsed.malformedCount, trimmedReply.startsWith('{') ? 1 : 0)
+                  : 0;
+            }
+          } else {
+            const textParsed = parseTextToolCalls(stepReply);
+            stepToolCalls = textParsed.calls;
+            malformedCount = textParsed.malformedCount;
+          }
+
+          if (stepToolCalls.length === 0 && malformedCount > 0) {
             if (!didToolParseRetry && step < stepLimit) {
               didToolParseRetry = true;
+              fullReply = fullReply.slice(0, prevFullReplyLen);
+              this.postMessage({
+                type: 'assistantReplace',
+                messageId,
+                text: stripToolCallBlocksForDisplay(fullReply),
+              });
               this.postMessage({
                 type: 'stepLog',
                 messageId,
                 text: `Malformed tool call in step ${step}; retrying once.`,
               });
               loopMessages.push(
-                { role: 'assistant', content: stepReply },
+                { role: 'assistant', content: rawStepContentForLoop },
                 {
                   role: 'user',
-                  content:
-                    'Your tool call JSON was malformed or missing a valid tool name. Re-emit a single valid ```tool JSON block, or answer concisely if no tool is needed.',
+                  content: useOllamaAgentSchema
+                    ? 'Your tool JSON was invalid. Respond ONLY with valid JSON: {"tool": "<name>", "arguments": {...}}. For edit_file set arguments.path and arguments.edits = [{"search": "...", "replace": "..."}].'
+                    : 'Your tool call JSON was malformed or missing a valid tool name. Re-emit a single valid ```tool JSON block, or answer concisely if no tool is needed.',
                 },
               );
               continue;
+            }
+            if (loopMessages.length > 6) {
+              this.postMessage({
+                type: 'contextBudgetHint',
+                show: true,
+                reason: 'Repeated malformed tool calls in long history: start a fresh chat',
+              });
             }
             sendTerminalError('Agent stopped: model emitted an invalid tool call twice.', 'API_ERROR');
             return;
@@ -2379,7 +2669,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.postMessage({ type: 'assistantDelta', messageId, text: truncNotice });
         }
 
-        if (stepToolCalls.length > 0 && step < stepLimit) {
+        if (stepToolCalls.length > 0 && step <= stepLimit) {
           const EXPANSION_TOOLS = new Set(['read_file', 'list_files', 'search_text']);
           const expansionCallsInStep = stepToolCalls.filter((tc) => EXPANSION_TOOLS.has(tc.name)).length;
           if (expansionCallsInStep > 0) {
@@ -2445,16 +2735,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             }
             if (tc.name === 'read_file' || tc.name === 'list_files' || tc.name === 'search_text') {
               const sig = `${tc.name}:${JSON.stringify(tc.arguments ?? {})}`;
-              if (!compactedLoopHistory && seenReadCallsInRun.has(sig)) {
+              const cachedOut = seenReadCallsInRun.get(sig);
+              if (cachedOut !== undefined) {
+                const argStr = String(tc.arguments?.path ?? tc.arguments?.glob ?? tc.arguments?.query ?? '');
                 return {
                   ok: true,
-                  output: `Already fetched ${tc.name}(${String(tc.arguments?.path ?? tc.arguments?.glob ?? tc.arguments?.query ?? '')}) in an earlier step above. Do not repeat the same read; inspect another range or answer/edit now.`,
+                  output:
+                    !budgetResult.compactedToolOutputs && budgetResult.droppedHistoryCount === 0
+                      ? `Already fetched ${tc.name}(${argStr}) in an earlier step above. Do not repeat the same read; inspect another range or answer/edit now.`
+                      : cachedOut,
                   decision: 'auto' as const,
                 };
               }
               const res = await toolExecutor.execute(tc);
               if (res.ok) {
-                seenReadCallsInRun.set(sig, String(tc.arguments?.path ?? ''));
+                seenReadCallsInRun.set(sig, res.output);
               }
               return res;
             }
@@ -2478,14 +2773,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             break;
           }
 
+          let maxRepeatInStep = 0;
+          let stepAllRepeated = execResults.length > 0;
           for (let i = 0; i < Math.min(stepToolCalls.length, execResults.length); i++) {
             const tc = stepToolCalls[i];
             const res = execResults[i];
             if (res.touchedFile) {
               touchedFiles.add(res.touchedFile);
               this.promptMemory.invalidateFile(res.touchedFile);
-              for (const [sig, fileRef] of seenReadCallsInRun.entries()) {
-                if (!fileRef || fileRef === res.touchedFile) {
+              for (const sig of Array.from(seenReadCallsInRun.keys())) {
+                if (sig.includes(res.touchedFile)) {
                   seenReadCallsInRun.delete(sig);
                 }
               }
@@ -2493,6 +2790,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             if (res.revertedForDiagnostics) {
               sawDiagnosticRevert = true;
               diagnosticRevertDetail = res.output;
+            }
+            const canonicalOut =
+              tc.name === 'read_file' || tc.name === 'list_files' || tc.name === 'search_text'
+                ? (seenReadCallsInRun.get(`${tc.name}:${JSON.stringify(tc.arguments ?? {})}`) ?? res.output)
+                : res.output;
+            const outHash = crypto.createHash('sha1').update(canonicalOut).digest('hex').slice(0, 12);
+            const loopKey = `${tc.name}:${JSON.stringify(tc.arguments ?? {})}:${outHash}`;
+            const repeatCount = (toolResultRepeatCounts.get(loopKey) ?? 0) + 1;
+            toolResultRepeatCounts.set(loopKey, repeatCount);
+            if (repeatCount > maxRepeatInStep) {
+              maxRepeatInStep = repeatCount;
+            }
+            if (repeatCount < 3) {
+              stepAllRepeated = false;
             }
             const argPreview =
               typeof tc.arguments.path === 'string'
@@ -2506,8 +2817,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             this.postMessage({
               type: 'stepLog',
               messageId,
-              text: `Step ${step}/${MAX_AGENT_STEPS} · ${tc.name}(${argPreview}) → ${res.decision} (${bytes} B)`,
+              text: `Step ${step}/${agentBudget ? agentBudget.snapshot().maxSteps : stepLimit} · ${tc.name}(${argPreview}) → ${res.decision} (${bytes} B)`,
             });
+
+            const toolContent =
+              repeatCount === 2
+                ? `${res.output}\n\n[Nudge: You already called ${tc.name}(${argPreview}) with identical output. Do not repeat it; answer or edit now.]`
+                : res.output;
 
             loopMessages.push(
               usedNativeTools
@@ -2515,16 +2831,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                     role: 'tool',
                     tool_call_id: tc.id,
                     name: tc.name,
-                    content: res.output,
+                    content: toolContent,
                   }
                 : {
                     role: 'user',
-                    content: `Tool result for ${tc.name}:\n${res.output}\n\nContinue.`,
+                    content: `Tool result for ${tc.name}:\n${toolContent}\n\nContinue.`,
                   },
             );
           }
+          if (stepAllRepeated && maxRepeatInStep >= 3) {
+            await finishWithAgentSummary(
+              `Stopped Agent run: repeated ${stepToolCalls[0].name} with identical results.`,
+            );
+            break;
+          }
           fullReply += '\n';
           continue;
+        }
+        if (stepToolCalls.length > 0 && !agentBudget) {
+          await finishWithAgentSummary(`Stopped run: reached step limit (${stepLimit} steps).`);
+          break;
         }
 
         if (
@@ -2899,6 +3225,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               routeMode: this.routeMode,
               localProvider: this.ollamaProvider,
               localModel: compactionModel,
+              numCtx: this.lastLocalNumCtx || configuredNumCtx,
               hasForegroundActive: () => Boolean(this.activeAbort),
               hasWarmLocalModel: async () => {
                 if (!this.ollamaOnline || this.activeAbort) return false;
@@ -2934,6 +3261,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (this.activeAbort === abort) {
         this.activeAbort = undefined;
       }
+      for (const cleanup of [...this.pendingPromptCleanups]) {
+        cleanup();
+      }
+      this.pendingPromptCleanups.clear();
+      for (const [reqId, resolve] of this.pendingApprovals.entries()) {
+        this.pendingApprovals.delete(reqId);
+        this.postMessage({ type: 'dismissPrompt', requestId: reqId });
+        resolve('reject');
+      }
+      for (const [qId, resolve] of this.pendingQuestions.entries()) {
+        this.pendingQuestions.delete(qId);
+        this.postMessage({ type: 'dismissPrompt', requestId: qId });
+        resolve(null);
+      }
+      this.prunePendingByMessage(20);
       if (!terminalSent) {
         sendTerminalDone({
           statusText: abort.signal.aborted ? `${activeModel} · stopped` : `${activeModel} · done`,
@@ -3097,6 +3439,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   </div>
   <div id="messages" class="messages" data-vscode-context='{"webviewSection":"messages","preventDefaultContextMenuItems":false}'></div>
   <div class="composer-wrap">
+    <div id="contextHintBanner" class="context-hint-banner hidden">
+      <span id="contextHintText">Context is getting long: start a new chat</span>
+      <div class="context-hint-actions">
+        <button id="newChatSummaryBtn" class="pill-btn" type="button">New chat with a summary</button>
+        <button id="dismissContextHintBtn" class="icon-only" type="button" title="Dismiss" aria-label="Dismiss">&times;</button>
+      </div>
+    </div>
     <div class="composer">
       <div id="mentionPopup" class="mention-popup hidden"></div>
       <div id="contextChips" class="context-chips"></div>

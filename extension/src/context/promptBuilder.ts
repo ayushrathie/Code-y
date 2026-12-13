@@ -1,5 +1,5 @@
 import { ChatMessage } from '../providers/types';
-import { TEXT_TOOL_PROTOCOL_FOOTER } from '../tools/toolProtocol';
+import { AGENT_JSON_SCHEMA_TOOL_FOOTER, TEXT_TOOL_PROTOCOL_FOOTER } from '../tools/toolProtocol';
 import { truncateToolOutput } from '../tools/outputTruncator';
 
 export interface MentionedFileContext {
@@ -31,6 +31,7 @@ export interface PromptBuildInput {
   expectEdit?: boolean;
   editFormat?: 'search-replace' | 'json-schema';
   enableTools?: boolean;
+  agentToolFormat?: 'text' | 'json-schema';
   includeActiveFile?: boolean;
   includeSelection?: boolean;
   includeOpenTabs?: boolean;
@@ -116,6 +117,7 @@ export function buildMessages(input: PromptBuildInput): ChatMessage[] {
     expectEdit = true,
     editFormat = 'search-replace',
     enableTools = false,
+    agentToolFormat = 'text',
     includeActiveFile = true,
     includeSelection = true,
     includeOpenTabs = true,
@@ -138,7 +140,7 @@ export function buildMessages(input: PromptBuildInput): ChatMessage[] {
 
   if (chatMode === 'agent') {
     systemParts.push(
-      'Agent rules: Use only real paths visible in Workspace files, Open tabs, list_files, or search_text — never invent placeholder paths. Run read_file, list_files, and search_text freely without calling ask_user, and never re-read the same lines twice. Stop reading chunk-by-chunk once attached context or 1-2 reads answer the request: for read-only questions (review, check out, explain, suggest, audit), answer directly without editing; for edit tasks, plan briefly, edit, and verify cleanly.',
+      'Agent rules: Do not edit files unless the request asks for a change. Use only real paths visible in Workspace files, Open tabs, list_files, or search_text — never invent placeholder paths. Run read_file, list_files, and search_text freely without calling ask_user, and never re-read the same lines twice. Stop reading chunk-by-chunk once attached context or 1-2 reads answer the request: for read-only questions (review, check out, explain, suggest, audit), answer directly without editing; for edit tasks, plan briefly, edit, and verify cleanly.',
     );
   }
 
@@ -223,7 +225,7 @@ export function buildMessages(input: PromptBuildInput): ChatMessage[] {
   }
 
   if (enableTools) {
-    userParts.push(TEXT_TOOL_PROTOCOL_FOOTER);
+    userParts.push(agentToolFormat === 'json-schema' ? AGENT_JSON_SCHEMA_TOOL_FOOTER : TEXT_TOOL_PROTOCOL_FOOTER);
   }
 
   messages.push({ role: 'user', content: userParts.join('\n\n') });
